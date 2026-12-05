@@ -19,8 +19,8 @@ class QueuePanel(QueueExpander):
     to do for it: whether it is shown is saved in the config (`memory`,
     `queue`), and it stays hidden when `show_all()` is called on a parent.
 
-    Where the panel is placed, and how much room it gets, is up to its parent.
-    At the moment that is the `SongListPaned`.
+    Where the panel is placed, and how much room it gets, is up to its parent:
+    the `QueuePaned`.
     """
 
     def __init__(self, library, player):

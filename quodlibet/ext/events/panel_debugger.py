@@ -12,7 +12,12 @@ panel, draw a border around it, or move it up and down.
 
 Panels are discovered by walking the main window's widget tree, so a new panel
 shows up here as soon as its class is defined in `quodlibet.qltk.panels`.
-Nothing is saved: everything is undone when the plugin is disabled.
+Nothing is saved: everything is undone when the plugin is disabled. The one
+exception: the queue is shown or hidden through its own setting, which is
+saved. It is put back to what it was when the plugin is disabled.
+
+Panels that share their place with others, like the queue with the main content
+(they are arranged by the `QueuePaned`), can be hidden but not moved.
 """
 
 import weakref
@@ -30,6 +35,11 @@ PANELS_PACKAGE = "quodlibet.qltk.panels"
 # nothing to keep in sync, nor to leak, on the Python side.
 BORDER_CLASS = "ql-panel-debug-border"
 HIDDEN_CLASS = "ql-panel-debug-hidden"
+"""Was visible, and hidden by us"""
+SHOWN_CLASS = "ql-panel-debug-shown"
+"""Was hidden (like the queue, if it is turned off), and shown by us"""
+NO_SHOW_ALL_CLASS = "ql-panel-debug-no-show-all"
+"""Had `no_show_all` set before we hid it, and gets it back"""
 BORDER_CSS = b".ql-panel-debug-border { border: 2px solid #e5484d; }"
 
 
@@ -43,6 +53,13 @@ class Entry:
     container: Gtk.Widget
     """What gets hidden: the panel, or whatever wraps it in the main box"""
     is_panel: bool
+    slot: Gtk.Widget
+    """The child of the main box that it is in. Can hold more than one entry"""
+
+    @property
+    def movable(self) -> bool:
+        """If it has its place in the main box to itself"""
+        return self.container is self.slot
 
     @property
     def tooltip(self) -> str:
@@ -70,6 +87,25 @@ def _find_panel(widget: Gtk.Widget) -> Gtk.Widget | None:
     return None
 
 
+def _entries_in(child: Gtk.Widget, slot: Gtk.Widget) -> list[Entry]:
+    """The entries in `child`, which is `slot` or part of it"""
+    if isinstance(child, Gtk.Paned):
+        if is_panel(child):
+            # Only arranges other panels (the `QueuePaned`): look inside
+            return [
+                e for inner in child.get_children() for e in _entries_in(inner, slot)
+            ]
+        # The browsers and the plugin sidebar. Not a panel (yet), so only
+        # listed to show where it is; don't look inside.
+        title = _("Main content (browsers and plugin sidebar)")
+        return [Entry(title, child, child, False, slot)]
+
+    panel = _find_panel(child)
+    if panel is None:
+        return []
+    return [Entry(type(panel).__name__, panel, child, True, slot)]
+
+
 def find_entries(window: Gtk.Window) -> list[Entry]:
     """The panels of the main window in UI order (top to bottom), with a
     placeholder for the main content block.
@@ -82,21 +118,20 @@ def find_entries(window: Gtk.Window) -> list[Entry]:
 
     entries = []
     for child in root.get_children():
-        if isinstance(child, Gtk.Paned):
-            # The browsers and the plugin sidebar. Not a panel (yet), so only
-            # listed to show where it is; don't look inside.
-            title = _("Main content (browsers and plugin sidebar)")
-            entries.append(Entry(title, child, child, is_panel=False))
-        else:
-            panel = _find_panel(child)
-            if panel is not None:
-                title = type(panel).__name__
-                entries.append(Entry(title, panel, child, is_panel=True))
+        entries.extend(_entries_in(child, child))
     return entries
 
 
 def _has_class(widget: Gtk.Widget, name: str) -> bool:
     return widget.get_style_context().has_class(name)
+
+
+def has_marks(entry: Entry) -> bool:
+    """If the plugin still remembers something about the visibility of `entry`"""
+    return any(
+        _has_class(entry.container, name)
+        for name in (HIDDEN_CLASS, SHOWN_CLASS, NO_SHOW_ALL_CLASS)
+    )
 
 
 def has_border(entry: Entry) -> bool:
@@ -114,17 +149,29 @@ def set_border(entry: Entry, on: bool):
 
 def set_shown(entry: Entry, shown: bool):
     container = entry.container
+    if shown == container.get_visible():
+        return
+
     context = container.get_style_context()
     if shown:
         if context.has_class(HIDDEN_CLASS):
+            # Back to how it was
             context.remove_class(HIDDEN_CLASS)
-            container.set_no_show_all(False)
+            container.set_no_show_all(context.has_class(NO_SHOW_ALL_CLASS))
+            context.remove_class(NO_SHOW_ALL_CLASS)
+        else:
+            context.add_class(SHOWN_CLASS)
         # Not show_all(): that would also reveal what is hidden inside
         container.show()
     else:
-        context.add_class(HIDDEN_CLASS)
-        # Stop a `show_all()` further up from bringing it back
-        container.set_no_show_all(True)
+        if context.has_class(SHOWN_CLASS):
+            context.remove_class(SHOWN_CLASS)
+        else:
+            context.add_class(HIDDEN_CLASS)
+            if container.get_no_show_all():
+                context.add_class(NO_SHOW_ALL_CLASS)
+            # Stop a `show_all()` further up from bringing it back
+            container.set_no_show_all(True)
         container.hide()
 
 
@@ -132,31 +179,39 @@ _original_order: list[Gtk.Widget] = []
 """The children of the main box before the first move, to be able to undo it"""
 
 
+def _neighbour_slot(window: Gtk.Window, entry: Entry, offset: int):
+    """The slot next to the one of `entry`, if it can swap places with it"""
+    if not entry.movable:
+        return None
+    slots = []
+    for e in find_entries(window):
+        if e.slot not in slots:
+            slots.append(e.slot)
+    if entry.slot not in slots:
+        return None
+    index = slots.index(entry.slot) + offset
+    return slots[index] if 0 <= index < len(slots) else None
+
+
 def can_move(window: Gtk.Window, entry: Entry, offset: int) -> bool:
     """If `entry` has a neighbour to swap places with (-1: above, 1: below)"""
-    entries = find_entries(window)
-    containers = [e.container for e in entries]
-    if entry.container not in containers:
-        return False
-    return 0 <= containers.index(entry.container) + offset < len(entries)
+    return _neighbour_slot(window, entry, offset) is not None
 
 
 def move(window: Gtk.Window, entry: Entry, offset: int) -> bool:
-    """Swap `entry` with the entry above (offset -1) or below it (offset 1).
+    """Swap `entry` with the one above (offset -1) or below it (offset 1).
 
-    The neighbour can also be the main content block, so that a panel can be
-    moved past it. Panels never go above the menu bar, as that isn't listed.
-    Returns whether anything moved."""
-    if not can_move(window, entry, offset):
+    A neighbour that shares its place with others (the main content, with the
+    queue below it) is passed as a whole. Panels never go above the menu bar,
+    as that isn't listed. Returns whether anything moved."""
+    neighbour = _neighbour_slot(window, entry, offset)
+    if neighbour is None:
         return False
 
     root = window.get_child()
-    containers = [e.container for e in find_entries(window)]
-    neighbour = containers[containers.index(entry.container) + offset]
-
     if not _original_order:
         _original_order.extend(root.get_children())
-    root.reorder_child(entry.container, root.get_children().index(neighbour))
+    root.reorder_child(entry.slot, root.get_children().index(neighbour))
     return True
 
 
@@ -181,6 +236,8 @@ def reset(window: Gtk.Window):
             set_border(entry, False)
         if _has_class(entry.container, HIDDEN_CLASS):
             set_shown(entry, True)
+        elif _has_class(entry.container, SHOWN_CLASS):
+            set_shown(entry, False)
     restore_order(window)
 
 
@@ -289,6 +346,8 @@ class PanelList(Gtk.Box):
             button = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
             button.set_tooltip_text(tooltip)
             button.set_sensitive(can_move(app.window, entry, offset))
+            if not entry.movable:
+                button.set_tooltip_text(_("It shares its place with other panels"))
             button.connect("clicked", self._on_move_clicked, entry, offset)
             box.pack_start(button, False, True, 0)
         return box

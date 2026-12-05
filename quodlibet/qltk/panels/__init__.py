@@ -13,7 +13,7 @@ from importlib import import_module
 _EXPORTS = {
     "TopBar": "quodlibet.qltk.panels.toolbar",
     "StatusBarBox": "quodlibet.qltk.panels.status",
-    "SongListPaned": "quodlibet.qltk.panels.songpane",
+    "QueuePaned": "quodlibet.qltk.panels.queuepaned",
     "QueuePanel": "quodlibet.qltk.panels.queuepanel",
 }
 __all__ = list(_EXPORTS)

@@ -59,7 +59,7 @@ from quodlibet.util.path import uri_is_valid
 from quodlibet.qltk.window import PersistentWindowMixin, Window, on_first_map
 from quodlibet.qltk.songlistcolumns import CurrentColumn
 
-from quodlibet.qltk.panels import QueuePanel, SongListPaned, StatusBarBox, TopBar
+from quodlibet.qltk.panels import QueuePaned, QueuePanel, StatusBarBox, TopBar
 
 
 class PlayerOptions(GObject.Object):
@@ -455,7 +455,9 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
         paned.pack1(self.__browserbox, resize=True)
         # We'll pack2 when necessary (when the first sidebar plugin is set up)
 
-        main_box.pack_start(paned, True, True, 0)
+        # The queue goes below all of that, over the full width of the window
+        queue_paned = QueuePaned(paned, self.qexpander)
+        main_box.pack_start(queue_paned, True, True, 0)
 
         play_order = PlayOrderWidget(self.songlist.model, player)
         statusbox = StatusBarBox(play_order, self.qexpander)
@@ -465,7 +467,9 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
         align = Align(statusbox, top=1, bottom=4, left=6, right=6)
         main_box.pack_start(align, False, True, 0)
 
-        self.songpane = SongListPaned(self.song_scroller, self.qexpander)
+        # What the browsers pack themselves around: only the song list now,
+        # the queue is no longer part of it
+        self.songpane = self.song_scroller
         self.songpane.show_all()
 
         try:
