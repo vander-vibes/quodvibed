@@ -15,6 +15,8 @@ _EXPORTS = {
     "StatusBarBox": "quodlibet.qltk.panels.status",
     "QueuePaned": "quodlibet.qltk.panels.queuepaned",
     "QueuePanel": "quodlibet.qltk.panels.queuepanel",
+    "SidebarPaned": "quodlibet.qltk.panels.sidebarpaned",
+    "SidebarPanel": "quodlibet.qltk.panels.sidebarpanel",
 }
 __all__ = list(_EXPORTS)
 

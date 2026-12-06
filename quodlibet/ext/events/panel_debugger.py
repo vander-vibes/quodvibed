@@ -16,8 +16,9 @@ Nothing is saved: everything is undone when the plugin is disabled. The one
 exception: the queue is shown or hidden through its own setting, which is
 saved. It is put back to what it was when the plugin is disabled.
 
-Panels that share their place with others, like the queue with the main content
-(they are arranged by the `QueuePaned`), can be hidden but not moved.
+Panels that share their place with others, like the sidebar, the main content
+and the queue (they are arranged by the `SidebarPaned` and the `QueuePaned`), can
+be hidden but not moved.
 """
 
 import weakref
@@ -87,19 +88,27 @@ def _find_panel(widget: Gtk.Widget) -> Gtk.Widget | None:
     return None
 
 
-def _entries_in(child: Gtk.Widget, slot: Gtk.Widget) -> list[Entry]:
-    """The entries in `child`, which is `slot` or part of it"""
-    if isinstance(child, Gtk.Paned):
+def _entries_in(child: Gtk.Widget, slot: Gtk.Widget, arranged: bool) -> list[Entry]:
+    """The entries in `child`, which is `slot` or part of it.
+
+    `arranged` is if `child` is in a panel that only arranges others."""
+    if isinstance(child, Gtk.Paned) and is_panel(child):
+        # Like the `SidebarPaned` and the `QueuePaned`: look inside
+        return [
+            entry
+            for inner in child.get_children()
+            for entry in _entries_in(inner, slot, True)
+        ]
+
+    if arranged:
         if is_panel(child):
-            # Only arranges other panels (the `QueuePaned`): look inside
-            return [
-                e for inner in child.get_children() for e in _entries_in(inner, slot)
-            ]
-        # The browsers and the plugin sidebar. Not a panel (yet), so only
-        # listed to show where it is; don't look inside.
-        title = _("Main content (browsers and plugin sidebar)")
+            return [Entry(type(child).__name__, child, child, True, slot)]
+        # What is next to the panels, and isn't one (yet): the browsers. Only
+        # listed to show where they are; don't look inside.
+        title = _("Main content (browsers)")
         return [Entry(title, child, child, False, slot)]
 
+    # A panel may be wrapped in something, like the status bar
     panel = _find_panel(child)
     if panel is None:
         return []
@@ -118,7 +127,7 @@ def find_entries(window: Gtk.Window) -> list[Entry]:
 
     entries = []
     for child in root.get_children():
-        entries.extend(_entries_in(child, child))
+        entries.extend(_entries_in(child, child, False))
     return entries
 
 

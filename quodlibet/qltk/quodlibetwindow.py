@@ -24,7 +24,6 @@ from quodlibet import util
 from quodlibet import app
 from quodlibet import ngettext
 from quodlibet import _
-from quodlibet.qltk.paned import ConfigRHPaned
 
 from quodlibet.qltk.appwindow import AppWindow
 from quodlibet.update import UpdateDialog
@@ -59,7 +58,14 @@ from quodlibet.util.path import uri_is_valid
 from quodlibet.qltk.window import PersistentWindowMixin, Window, on_first_map
 from quodlibet.qltk.songlistcolumns import CurrentColumn
 
-from quodlibet.qltk.panels import QueuePaned, QueuePanel, StatusBarBox, TopBar
+from quodlibet.qltk.panels import (
+    QueuePaned,
+    QueuePanel,
+    SidebarPaned,
+    SidebarPanel,
+    StatusBarBox,
+    TopBar,
+)
 
 
 class PlayerOptions(GObject.Object):
@@ -395,7 +401,7 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
 
         main_box = Gtk.VBox()
         self.add(main_box)
-        self.side_book = qltk.Notebook()
+        self.side_book = SidebarPanel()
 
         # get the playlist up before other stuff
         self.songlist = MainSongList(library, player)
@@ -451,13 +457,12 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
         self.top_bar = top_bar
 
         self.__browserbox = Align(top=3, bottom=3)
-        self.__paned = paned = ConfigRHPaned("memory", "sidebar_pos", 0.25)
-        paned.pack1(self.__browserbox, resize=True)
-        # We'll pack2 when necessary (when the first sidebar plugin is set up)
 
-        # The queue goes below all of that, over the full width of the window
-        queue_paned = QueuePaned(paned, self.qexpander)
-        main_box.pack_start(queue_paned, True, True, 0)
+        # The queue goes below the browsers, over the full width of the window
+        queue_paned = QueuePaned(self.__browserbox, self.qexpander)
+        # and the sidebar above them, also over the full width
+        sidebar_paned = SidebarPaned(self.side_book, queue_paned)
+        main_box.pack_start(sidebar_paned, True, True, 0)
 
         play_order = PlayOrderWidget(self.songlist.model, player)
         statusbox = StatusBarBox(play_order, self.qexpander)
@@ -542,31 +547,14 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
         self.side_book.hide()
 
     def add_sidebar(self, box, name):
-        vbox = Gtk.Box(margin=0)
-        vbox.pack_start(box, True, True, 0)
-        vbox.show()
-        if self.side_book_empty:
-            self.add_sidebar_to_layout(self.side_book)
-        self.side_book.append_page(vbox, label=name)
-        self.side_book.set_tab_detachable(vbox, False)
-        self.side_book.show_all()
-        return vbox
+        return self.side_book.add_sidebar(box, name)
 
     def remove_sidebar(self, widget):
-        self.side_book.remove_page(self.side_book.page_num(widget))
-        if self.side_book_empty:
-            print_d("Hiding sidebar")
-            self.__paned.remove(self.__paned.get_children()[1])
-
-    def add_sidebar_to_layout(self, widget):
-        print_d("Recreating sidebar")
-        align = Align(widget, top=6, bottom=3)
-        self.__paned.pack2(align, shrink=True)
-        align.show_all()
+        self.side_book.remove_sidebar(widget)
 
     @property
     def side_book_empty(self):
-        return not self.side_book.get_children()
+        return self.side_book.empty
 
     def set_seekbar_widget(self, widget):
         """Add an alternative seek bar widget.
