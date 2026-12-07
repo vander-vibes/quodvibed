@@ -45,7 +45,7 @@ from quodlibet.qltk.properties import SongProperties
 from quodlibet.qltk.prefs import PreferencesWindow
 from quodlibet.qltk.songlist import SongList, get_columns, set_columns
 from quodlibet.qltk.songmodel import PlaylistMux
-from quodlibet.qltk.x import Align, ScrolledWindow, Action
+from quodlibet.qltk.x import ScrolledWindow, Action
 from quodlibet.qltk.x import ToggleAction, RadioAction
 from quodlibet.qltk.x import SeparatorMenuItem, MenuItem
 from quodlibet.qltk import Icons
@@ -59,13 +59,18 @@ from quodlibet.qltk.window import PersistentWindowMixin, Window, on_first_map
 from quodlibet.qltk.songlistcolumns import CurrentColumn
 
 from quodlibet.qltk.panels import (
-    QueuePaned,
+    BrowserPanel,
+    PlaybackPanel,
     QueuePanel,
-    SidebarPaned,
     SidebarPanel,
-    StatusBarBox,
-    TopBar,
+    UtilityPanel,
 )
+from quodlibet.qltk.panelslot import PanelSlot, PanelStack
+
+# DEPRECATED (backwards compatibility with main): these classes used to be
+# defined in this module. Keep the old import paths working.
+TopBar = PlaybackPanel
+StatusBarBox = UtilityPanel
 
 
 class PlayerOptions(GObject.Object):
@@ -399,9 +404,10 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
         self.__update_title(player)
         self.set_default_size(600, 480)
 
-        main_box = Gtk.VBox()
+        main_box = PanelStack()
         self.add(main_box)
-        self.side_book = SidebarPanel()
+        self._header_widgets = []
+        self.sidebar_panel = SidebarPanel()
 
         # get the playlist up before other stuff
         self.songlist = MainSongList(library, player)
@@ -416,9 +422,9 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
         self.song_scroller.set_shadow_type(Gtk.ShadowType.IN)
         self.song_scroller.add(self.songlist)
 
-        self.qexpander = QueuePanel(library, player)
+        self.queue_panel = QueuePanel(library, player)
 
-        self.playlist = PlaylistMux(player, self.qexpander.model, self.songlist.model)
+        self.playlist = PlaylistMux(player, self.queue_panel.model, self.songlist.model)
 
         self.__player = player
         # create main menubar, load/restore accelerator groups
@@ -452,25 +458,78 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
 
         main_box.pack_start(menubar, False, True, 0)
 
-        top_bar = TopBar(self, player, library)
-        main_box.pack_start(top_bar, False, True, 0)
-        self.top_bar = top_bar
+        self.playback_panel = PlaybackPanel(self, player, library)
+        self.playback_panel.show_all()
+        self.playback_slot = PanelSlot(
+            self.playback_panel,
+            "memory",
+            "playback_panel_share",
+            0.15,
+            takes_share=False,
+        )
+        main_box.pack_start(self.playback_slot, False, True, 0)
+        main_box.register_panel(self.playback_slot)
 
-        self.__browserbox = Align(top=3, bottom=3)
+        self.browser_panel = BrowserPanel()
+        self.browser_panel.show_all()
 
-        # The queue goes below the browsers, over the full width of the window
-        queue_paned = QueuePaned(self.__browserbox, self.qexpander)
-        # and the sidebar above them, also over the full width
-        sidebar_paned = SidebarPaned(self.side_book, queue_paned)
-        main_box.pack_start(sidebar_paned, True, True, 0)
+        # Each panel has its own slot in the window, over the full width. The
+        # slots are plain containers, so the panels can be moved and resized
+        # independently (see the Panel Debugger plugin).
+        self.sidebar_slot = PanelSlot(
+            self.sidebar_panel,
+            "memory",
+            "sidebar_panel_position",
+            0.25,
+            legacy_option="sidebar_panel_pos",
+            grip_edge=Gtk.PositionType.BOTTOM,
+            both_grips=True,
+        )
+        main_box.pack_start(self.sidebar_slot, False, True, 0)
+        main_box.register_panel(self.sidebar_slot)
+
+        # Flexible panels share the remaining height; the default remainder
+        # goes to the browsers, wherever they have been moved to.
+        self.browser_slot = PanelSlot(
+            self.browser_panel,
+            "memory",
+            "browser_panel_share",
+            0.5,
+            takes_share=False,
+        )
+        main_box.pack_start(self.browser_slot, False, True, 0)
+        main_box.register_panel(self.browser_slot, flexible=True)
+
+        self.queue_slot = PanelSlot(
+            self.queue_panel,
+            "memory",
+            "queue_panel_share",
+            0.25,
+            legacy_option="queue_panel_position",
+            legacy_invert=True,
+            grip_edge=Gtk.PositionType.TOP,
+            both_grips=True,
+            takes_share=self.queue_panel.get_expanded,
+            on_expand=lambda: self.queue_panel.set_expanded(True),
+        )
+        main_box.pack_start(self.queue_slot, False, True, 0)
+        main_box.register_panel(self.queue_slot)
 
         play_order = PlayOrderWidget(self.songlist.model, player)
-        statusbox = StatusBarBox(play_order, self.qexpander)
+        self.utility_panel = UtilityPanel(play_order, self.queue_panel)
+        self.utility_panel.show_all()
         self.order = play_order
-        self.statusbar = statusbox.statusbar
+        self.status_bar = self.utility_panel.status_bar
 
-        align = Align(statusbox, top=1, bottom=4, left=6, right=6)
-        main_box.pack_start(align, False, True, 0)
+        self.utility_slot = PanelSlot(
+            self.utility_panel,
+            "memory",
+            "utility_panel_share",
+            0.1,
+            takes_share=False,
+        )
+        main_box.pack_start(self.utility_slot, False, True, 0)
+        main_box.register_panel(self.utility_slot)
 
         # What the browsers pack themselves around: only the song list now,
         # the queue is no longer part of it
@@ -543,18 +602,58 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
 
         self.enable_window_tracking("quodlibet")
 
-    def hide_side_book(self):
-        self.side_book.hide()
+    def hide_sidebar(self):
+        self.sidebar_panel.hide()
 
     def add_sidebar(self, box, name):
-        return self.side_book.add_sidebar(box, name)
+        return self.sidebar_panel.add_sidebar(box, name)
 
     def remove_sidebar(self, widget):
-        self.side_book.remove_sidebar(widget)
+        self.sidebar_panel.remove_sidebar(widget)
 
     @property
-    def side_book_empty(self):
-        return self.side_book.empty
+    def sidebar_empty(self):
+        return self.sidebar_panel.empty
+
+    def add_header_widget(self, widget):
+        """Add a full-width widget below the playback panel.
+
+        This is a stable place for plugin widgets that should stay attached to
+        the window header, independent of where the Panel Debugger moves the
+        panels. The widget is shown and returned.
+
+        Args:
+            widget (Gtk.Widget): the widget to add
+        Returns:
+            Gtk.Widget: the same widget
+        """
+
+        root = self.get_child()
+        root.pack_start(widget, False, True, 0)
+        children = root.get_children()
+        if self.playback_slot in children:
+            index = children.index(self.playback_slot) + 1
+        else:
+            index = 1  # below the menu bar
+        # Keep header widgets in the order they were added.
+        for existing in self._header_widgets:
+            if existing.get_parent() is root:
+                index = max(index, root.get_children().index(existing) + 1)
+        root.reorder_child(widget, index)
+        self._header_widgets.append(widget)
+        widget.show_all()
+        return widget
+
+    def remove_header_widget(self, widget):
+        """Remove a widget added with :meth:`add_header_widget`."""
+
+        try:
+            self._header_widgets.remove(widget)
+        except ValueError:
+            pass
+        parent = widget.get_parent()
+        if parent is not None:
+            parent.remove(widget)
 
     def set_seekbar_widget(self, widget):
         """Add an alternative seek bar widget.
@@ -563,7 +662,46 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
             widget (Gtk.Widget): a new widget or None to remove the current one
         """
 
-        self.top_bar.set_seekbar_widget(widget)
+        self.playback_panel.set_seekbar_widget(widget)
+
+    # --- DEPRECATED (backwards compatibility with main) --------------------
+    # These names were part of the window's de-facto API before the panels
+    # were extracted. They read through to the canonical names above.
+
+    @property
+    def top_bar(self):
+        """Deprecated alias for :attr:`playback_panel`."""
+
+        return self.playback_panel
+
+    @property
+    def qexpander(self):
+        """Deprecated alias for :attr:`queue_panel`."""
+
+        return self.queue_panel
+
+    @property
+    def side_book(self):
+        """Deprecated alias for :attr:`sidebar_panel`."""
+
+        return self.sidebar_panel
+
+    @property
+    def side_book_empty(self):
+        """Deprecated alias for :attr:`sidebar_empty`."""
+
+        return self.sidebar_empty
+
+    @property
+    def statusbar(self):
+        """Deprecated alias for :attr:`status_bar`."""
+
+        return self.status_bar
+
+    def hide_side_book(self):
+        """Deprecated alias for :meth:`hide_sidebar`."""
+
+        self.hide_sidebar()
 
     def set_as_osx_window(self, osx_app):
         assert osx_app
@@ -1001,7 +1139,7 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
 
         player.replaygain_profiles[1] = self.browser.replaygain_profiles
         player.reset_replaygain()
-        self.__browserbox.add(container)
+        self.browser_panel.add(container)
         container.show()
         self._filter_menu.set_browser(self.browser)
         self.__hide_headers()
@@ -1071,15 +1209,15 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
         queue_should_jump = (
             song
             and player.song is song
-            and not self.qexpander.queue._activated
+            and not self.queue_panel.queue._activated
             and config.getboolean("settings", "jump")
-            and self.qexpander.queue.sourced
+            and self.queue_panel.queue.sourced
             and config.getboolean("memory", "queue_keep_songs")
         )
         if main_should_jump:
             self.__jump_to_current(False, self.songlist)
         elif queue_should_jump:
-            self.__jump_to_current(False, self.qexpander.queue)
+            self.__jump_to_current(False, self.queue_panel.queue)
 
     def __play_pause(self, *args):
         app.player.playpause()
@@ -1111,9 +1249,9 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
         if not songlist:
             if (
                 config.getboolean("memory", "queue_keep_songs")
-                and self.qexpander.queue.sourced
+                and self.queue_panel.queue.sourced
             ):
-                songlist = self.qexpander.queue
+                songlist = self.queue_panel.queue
             else:
                 songlist = self.songlist
 
@@ -1284,7 +1422,7 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
         t = self.browser.status_text(
             count=len(songs), time=util.format_time_preferred(length)
         )
-        self.statusbar.set_default_text(t)
+        self.status_bar.set_default_text(t)
 
 
 class ConfirmEnqueue(qltk.Message):

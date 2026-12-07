@@ -21,7 +21,9 @@ from quodlibet.qltk.x import Align
 from quodlibet.util import connect_destroy
 
 
-class TopBar(Gtk.Toolbar):
+class PlaybackPanel(Gtk.Toolbar):
+    """The playback controls, song info and cover, wherever they are shown."""
+
     def __init__(self, parent, player, library):
         super().__init__()
 
@@ -96,3 +98,8 @@ class TopBar(Gtk.Toolbar):
 
     def __song_art_changed(self, player, songs, library):
         self.image.refresh()
+
+
+# DEPRECATED (backwards compatibility): the old name, kept so that imports
+# such as ``from quodlibet.qltk.panels.toolbar import TopBar`` keep working.
+TopBar = PlaybackPanel

@@ -64,7 +64,10 @@ class ScrolledWindow(Gtk.ScrolledWindow):
         # This removes the top border in case the ScrolledWindow
         # is drawn right below the toolbar.
         try:
-            top_bar = toplevel.top_bar
+            top_bar = getattr(toplevel, "playback_panel", None)
+            if top_bar is None:
+                # DEPRECATED: windows from before the panel was renamed
+                top_bar = getattr(toplevel, "top_bar", None)
             if not isinstance(top_bar, Gtk.Widget):
                 raise TypeError
         except (AttributeError, TypeError):

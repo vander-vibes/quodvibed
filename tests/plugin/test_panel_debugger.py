@@ -63,16 +63,16 @@ class TPanelDebugger(PluginTestCase):
     def _entry(self, title):
         return [e for e in self._entries() if e.title == title][0]
 
-    def _queue_paned(self):
-        return self.window.qexpander.get_parent()
+    def _queue_slot(self):
+        return self.window.queue_slot
 
     def _show_queue(self):
-        self.window.qexpander.set_visible(True)
+        self.window.queue_panel.set_visible(True)
         self.window.show_all()
         run_gtk_loop()
 
-    def _sidebar_paned(self):
-        return self.window.side_book.get_parent()
+    def _sidebar_slot(self):
+        return self.window.sidebar_slot
 
     def _show_panels(self):
         """Everything shown, to be able to look at where things are"""
@@ -83,10 +83,10 @@ class TPanelDebugger(PluginTestCase):
 
     def test_order_follows_the_ui(self):
         titles = self._titles()
-        assert titles[0] == "TopBar"
+        assert titles[0] == "PlaybackPanel"
         assert titles[1] == "SidebarPanel"
-        assert titles[2].startswith("Main content")
-        assert titles[3:] == ["QueuePanel", "StatusBarBox"]
+        assert titles[2] == "BrowserPanel"
+        assert titles[3:] == ["QueuePanel", "UtilityPanel"]
 
     def test_entries_are_in_screen_order(self):
         self._show_panels()
@@ -94,35 +94,41 @@ class TPanelDebugger(PluginTestCase):
         assert ys == sorted(ys)
         assert len(set(ys)) == len(ys)
 
-    def test_content_block_is_a_placeholder(self):
+    def test_browser_is_a_panel(self):
         entries = self._entries()
-        placeholder = entries[2]
-        assert not placeholder.is_panel
-        assert placeholder.widget is self._queue_paned().get_child1()
-        assert [e.is_panel for e in entries] == [True, True, False, True, True]
+        browser = entries[2]
+        assert browser.widget is self.window.browser_panel
+        assert all(self.mod.is_panel(entry.widget) for entry in entries)
 
-    def test_looks_inside_the_paneds(self):
-        sidebar_paned = self._sidebar_paned()
-        queue_paned = self._queue_paned()
-        assert queue_paned is sidebar_paned.get_child2()
-        for title in ("QueuePaned", "SidebarPaned"):
-            assert title not in self._titles()
-        _top, sidebar, content, queue, _status = self._entries()
-        assert sidebar.container is sidebar_paned.get_child1()
-        assert sidebar.widget is self.window.side_book
-        assert content.container is queue_paned.get_child1()
-        assert queue.container is queue_paned.get_child2()
-        assert queue.widget is self.window.qexpander
+    def test_header_widgets_are_not_listed(self):
+        self.window.add_header_widget(Gtk.Label(label="header"))
+        entries = self._entries()
+        # Header widgets do not add rows to the panel list.
+        assert len(entries) == 5
+        assert [e.title for e in entries].count("BrowserPanel") == 1
+        assert not any(e.title == "GtkLabel" for e in entries)
+
+    def test_looks_inside_the_wrappers(self):
+        _top, sidebar, browser, queue, _status = self._entries()
+        assert sidebar.container is self._sidebar_slot()
+        assert sidebar.widget is self.window.sidebar_panel
+        assert browser.container is self.window.browser_slot
+        assert browser.widget is self.window.browser_panel
+        assert queue.container is self._queue_slot()
+        assert queue.widget is self.window.queue_panel
+        # the wrapper is not a panel itself
+        assert "PanelSlot" not in self._titles()
 
     def test_places(self):
-        top, sidebar, content, queue, status = self._entries()
-        assert sidebar.slot is content.slot is queue.slot is self._sidebar_paned()
-        assert top.slot is top.container
-        # wrapped in an Align, which is what is hidden and moved
-        assert status.slot is status.container
-        assert status.widget is not status.container
-        entries = (top, sidebar, content, queue, status)
-        assert [e.movable for e in entries] == [True, False, False, False, True]
+        top, sidebar, browser, queue, status = self._entries()
+        assert sidebar.slot is self._sidebar_slot()
+        assert queue.slot is self._queue_slot()
+        assert browser.slot is browser.container is self.window.browser_slot
+        assert top.slot is top.container is self.window.playback_slot
+        assert status.slot is status.container is self.window.utility_slot
+        assert status.widget is self.window.utility_panel
+        entries = (top, sidebar, browser, queue, status)
+        assert all(e.movable for e in entries)
 
     # --- hiding
 
@@ -136,13 +142,34 @@ class TPanelDebugger(PluginTestCase):
         assert not top.container.get_visible()
         self.mod.set_shown(top, True)
         assert top.container.get_visible()
-        assert not top.container.get_no_show_all()
+        assert top.container.get_no_show_all()
 
-    def test_hide_status_bar_hides_its_wrapper(self):
+    def test_hide_status_bar(self):
         status = self._entries()[-1]
-        assert status.container is not status.widget  # wrapped in an Align
+        assert status.container is self.window.utility_slot
+        assert status.widget is self.window.utility_panel
         self.mod.set_shown(status, False)
         assert not status.container.get_visible()
+
+    def test_hide_browser_panel(self):
+        browser = self._entry("BrowserPanel")
+        self.mod.set_shown(browser, False)
+        assert not browser.container.get_visible()
+        self.window.get_child().show_all()
+        assert not browser.container.get_visible()
+        self.mod.set_shown(browser, True)
+        assert browser.container.get_visible()
+
+    def test_border_colors_are_panel_specific(self):
+        entries = self._entries()
+        colors = []
+        for entry in entries:
+            name = type(entry.widget).__name__
+            self.mod.set_border(entry, True)
+            color_class = self.mod._border_color_class(name)
+            assert self.mod._has_class(entry.widget, color_class)
+            colors.append(self.mod.BORDER_COLORS[name])
+        assert len(set(colors)) == len(entries)
 
     def test_hiding_twice_does_nothing(self):
         top = self._entries()[0]
@@ -155,10 +182,13 @@ class TPanelDebugger(PluginTestCase):
     def test_hide_the_queue(self):
         self._show_queue()
         queue = self._entry("QueuePanel")
+        slot = self._queue_slot()
         self.mod.set_shown(queue, False)
-        assert not self.window.qexpander.get_visible()
+        assert not self.window.queue_panel.get_visible()
+        assert not slot.get_visible()
         self.mod.set_shown(queue, True)
-        assert self.window.qexpander.get_visible()
+        assert self.window.queue_panel.get_visible()
+        assert slot.get_visible()
         # It had this on from the start, and must keep it: a `show_all()`
         # would reveal the queue when it has been turned off otherwise
         assert queue.container.get_no_show_all()
@@ -175,58 +205,67 @@ class TPanelDebugger(PluginTestCase):
         self._show_queue()
         self.mod.set_shown(self._entry("QueuePanel"), False)
         self.plugin.disabled()
-        assert self.window.qexpander.get_visible()
+        assert self.window.queue_panel.get_visible()
         assert config.getboolean("memory", "queue")
-        assert self.window.qexpander.get_no_show_all()
+        assert self.window.queue_panel.get_no_show_all()
         self.plugin.enabled()
 
     def test_disable_hides_a_queue_it_showed(self):
         """The queue is off to begin with: it must be off in the end, too"""
-        self.window.qexpander.set_visible(False)
+        self.window.queue_panel.set_visible(False)
         queue = self._entry("QueuePanel")
         self.mod.set_shown(queue, True)
-        assert self.window.qexpander.get_visible()
+        assert self.window.queue_panel.get_visible()
         self.plugin.disabled()
-        assert not self.window.qexpander.get_visible()
+        assert not self.window.queue_panel.get_visible()
         assert not config.getboolean("memory", "queue")
         self.plugin.enabled()
 
     def test_showing_the_queue_again_forgets_it(self):
-        self.window.qexpander.set_visible(False)
+        self.window.queue_panel.set_visible(False)
         queue = self._entry("QueuePanel")
         self.mod.set_shown(queue, True)
         self.mod.set_shown(queue, False)
-        assert not self.window.qexpander.get_visible()
+        assert not self.window.queue_panel.get_visible()
         assert not self.mod.has_marks(queue)
 
     def test_the_sidebar_is_hidden_to_begin_with(self):
         sidebar = self._entry("SidebarPanel")
+        slot = self._sidebar_slot()
         assert not sidebar.container.get_visible()
+        assert not slot.get_visible()
         assert sidebar.container.get_no_show_all()
 
     def test_show_the_empty_sidebar_and_undo(self):
         sidebar = self._entry("SidebarPanel")
+        slot = self._sidebar_slot()
         self.mod.set_shown(sidebar, True)
-        assert self.window.side_book.get_visible()
+        assert self.window.sidebar_panel.get_visible()
+        assert slot.get_visible()
         self.plugin.disabled()
-        assert not self.window.side_book.get_visible()
-        assert self.window.side_book.get_no_show_all()
+        assert not self.window.sidebar_panel.get_visible()
+        assert not slot.get_visible()
+        assert self.window.sidebar_panel.get_no_show_all()
         assert not self.mod.has_marks(sidebar)
         self.plugin.enabled()
 
     def test_hide_the_sidebar_with_a_page(self):
         page = self.window.add_sidebar(Gtk.Label(label="a page"), "Page")
         sidebar = self._entry("SidebarPanel")
-        assert self.window.side_book.get_visible()
+        slot = self._sidebar_slot()
+        assert self.window.sidebar_panel.get_visible()
         self.mod.set_shown(sidebar, False)
-        assert not self.window.side_book.get_visible()
+        assert not self.window.sidebar_panel.get_visible()
+        assert not slot.get_visible()
         # Another page must not be hidden too, nor must it stay hidden
         self.mod.set_shown(sidebar, True)
-        assert self.window.side_book.get_visible()
-        assert self.window.side_book.get_no_show_all()
+        assert self.window.sidebar_panel.get_visible()
+        assert slot.get_visible()
+        assert self.window.sidebar_panel.get_no_show_all()
         assert not self.mod.has_marks(sidebar)
         self.window.remove_sidebar(page)
-        assert not self.window.side_book.get_visible()
+        assert not self.window.sidebar_panel.get_visible()
+        assert not slot.get_visible()
 
     # --- borders
 
@@ -242,7 +281,7 @@ class TPanelDebugger(PluginTestCase):
         queue = self._entry("QueuePanel")
         self.mod.set_border(queue, True)
         assert self.mod.has_border(queue)
-        assert self.mod._has_class(self.window.qexpander, self.mod.BORDER_CLASS)
+        assert self.mod._has_class(self.window.queue_panel, self.mod.BORDER_CLASS)
 
     def test_disable_undoes_everything(self):
         top, _sidebar, _content, queue, status = self._entries()
@@ -256,7 +295,7 @@ class TPanelDebugger(PluginTestCase):
         for entry in (top, queue, status):
             assert not self.mod.has_border(entry)
         assert status.container.get_visible()
-        assert not status.container.get_no_show_all()
+        assert status.container.get_no_show_all()
         # and is harmless to repeat
         self.plugin.disabled()
         self.plugin.enabled()
@@ -267,35 +306,46 @@ class TPanelDebugger(PluginTestCase):
         self._show_panels()
         top = self._entries()[0]
         assert self.mod.move(self.window, top, 1)
-        # past the sidebar, the content and the queue, as they come together
+        # Every panel has its own place, so this is one step
         titles = self._titles()
         assert titles[0] == "SidebarPanel"
-        assert titles[1].startswith("Main content")
-        assert titles[2:] == ["QueuePanel", "TopBar", "StatusBarBox"]
+        assert titles[1] == "PlaybackPanel"
+        assert titles[2] == "BrowserPanel"
+        assert titles[3:] == ["QueuePanel", "UtilityPanel"]
         ys = self._ys()
         assert ys == sorted(ys)
 
     def test_move_top_bar_under_status_bar(self):
         self._show_panels()
         top = self._entries()[0]
-        assert self.mod.move(self.window, top, 1)
-        assert self.mod.move(self.window, top, 1)
+        for _i in range(4):
+            assert self.mod.move(self.window, top, 1)
         assert not self.mod.move(self.window, top, 1)  # the end
-        assert self._titles()[3:] == ["StatusBarBox", "TopBar"]
+        assert self._titles() == [
+            "SidebarPanel",
+            "BrowserPanel",
+            "QueuePanel",
+            "UtilityPanel",
+            "PlaybackPanel",
+        ]
         ys = self._ys()
         assert ys == sorted(ys)
 
     def test_swap_top_bar_and_status_bar(self):
         self._show_panels()
         top, *_middle, status = self._entries()
-        self.mod.move(self.window, top, 1)
-        self.mod.move(self.window, top, 1)
-        self.mod.move(self.window, status, -1)
+        for _i in range(4):
+            self.mod.move(self.window, top, 1)
+        # Now the status bar is right above the top bar; swap them back
+        assert self.mod.move(self.window, status, 1)
         titles = self._titles()
-        assert titles[0] == "StatusBarBox"
-        assert titles[1] == "SidebarPanel"
-        assert titles[2].startswith("Main content")
-        assert titles[3:] == ["QueuePanel", "TopBar"]
+        assert titles == [
+            "SidebarPanel",
+            "BrowserPanel",
+            "QueuePanel",
+            "PlaybackPanel",
+            "UtilityPanel",
+        ]
         ys = self._ys()
         assert ys == sorted(ys)
 
@@ -304,9 +354,9 @@ class TPanelDebugger(PluginTestCase):
         status = self._entries()[-1]
         assert self.mod.move(self.window, status, -1)
         titles = self._titles()
-        assert titles[:3] == ["TopBar", "StatusBarBox", "SidebarPanel"]
-        assert titles[3].startswith("Main content")
-        assert titles[4] == "QueuePanel"
+        assert titles[:2] == ["PlaybackPanel", "SidebarPanel"]
+        assert titles[2] == "BrowserPanel"
+        assert titles[3:] == ["UtilityPanel", "QueuePanel"]
         ys = self._ys()
         assert ys == sorted(ys)
 
@@ -319,27 +369,46 @@ class TPanelDebugger(PluginTestCase):
         assert self.mod.can_move(self.window, top, 1)
         assert not self.mod.has_moved()
 
-    def test_what_shares_a_place_cant_be_moved(self):
-        _top, sidebar, content, queue, _status = self._entries()
-        before = self.window.get_child().get_children()
-        for entry in (sidebar, content, queue):
-            for offset in (-1, 1):
-                assert not self.mod.can_move(self.window, entry, offset)
-                assert not self.mod.move(self.window, entry, offset)
-        assert not self.mod.has_moved()
-        assert self.window.get_child().get_children() == before
+    def test_every_panel_can_move(self):
+        _top, sidebar, browser, queue, status = self._entries()
+        assert sidebar.movable
+        assert browser.movable
+        assert queue.movable
+        assert status.movable
 
-    def test_moving_keeps_the_panels_together(self):
-        sidebar_paned = self._sidebar_paned()
-        queue_paned = self._queue_paned()
-        content = self._entry("Main content (browsers)").widget
+    def test_browser_panel_can_be_moved(self):
+        browser = self._entry("BrowserPanel")
+        before = self.window.get_child().get_children()
+        assert self.mod.can_move(self.window, browser, 1)
+        assert self.mod.move(self.window, browser, 1)
+        assert self.window.get_child().get_children() != before
+        assert self._titles()[2] == "QueuePanel"
+
+    def test_move_the_queue_on_its_own(self):
+        """Unlike before, the queue does not drag the content with it"""
+        self._show_panels()
+        queue = self._entry("QueuePanel")
+        assert self.mod.move(self.window, queue, -1)
+        assert self._titles() == [
+            "PlaybackPanel",
+            "SidebarPanel",
+            "QueuePanel",
+            "BrowserPanel",
+            "UtilityPanel",
+        ]
+        ys = self._ys()
+        assert ys == sorted(ys)
+
+    def test_moving_keeps_panels_in_their_slots(self):
+        sidebar_slot = self._sidebar_slot()
+        queue_slot = self._queue_slot()
         self.mod.move(self.window, self._entries()[0], 1)
-        assert self._sidebar_paned() is sidebar_paned
-        assert self._queue_paned() is queue_paned
-        assert sidebar_paned.get_child1() is self.window.side_book
-        assert sidebar_paned.get_child2() is queue_paned
-        assert queue_paned.get_child1() is content
-        assert queue_paned.get_child2() is self.window.qexpander
+        assert self._sidebar_slot() is sidebar_slot
+        assert self._queue_slot() is queue_slot
+        assert sidebar_slot.panel is self.window.sidebar_panel
+        assert queue_slot.panel is self.window.queue_panel
+        assert self.window.sidebar_panel.get_parent().get_parent() is sidebar_slot
+        assert self.window.queue_panel.get_parent().get_parent() is queue_slot
 
     def test_menu_bar_stays_on_top(self):
         root = self.window.get_child()
@@ -354,7 +423,7 @@ class TPanelDebugger(PluginTestCase):
         self.mod.set_border(top, True)
         self.mod.set_shown(top, False)
         self.mod.move(self.window, top, 1)
-        top = self._entry("TopBar")
+        top = self._entry("PlaybackPanel")
         assert self.mod.has_border(top)
         assert not top.container.get_visible()
 
@@ -393,7 +462,7 @@ class TPanelDebugger(PluginTestCase):
 
     def _move_buttons(self, grid, row):
         for cell in self._cells(grid, row):
-            if grid.child_get_property(cell, "left-attach") == 4:
+            if grid.child_get_property(cell, "left-attach") == 5:
                 return cell.get_children()
         return []
 
@@ -414,19 +483,16 @@ class TPanelDebugger(PluginTestCase):
         rows = {grid.child_get_property(c, "top-attach") for c in grid.get_children()}
         assert rows == {0, 1, 2, 3, 4, 5}
         titles = self._row_titles(grid)
-        assert titles[1] == "TopBar"
+        assert titles[1] == "PlaybackPanel"
         assert titles[2] == "SidebarPanel"
-        assert titles[3].startswith("Main content")
-        assert [titles[4], titles[5]] == ["QueuePanel", "StatusBarBox"]
-        # the placeholder (row 3) has no check buttons, nor buttons at all
-        cells = self._cells(grid, 3)
-        assert not any(isinstance(c, (Gtk.CheckButton, Gtk.Button)) for c in cells)
-        # but the panels have two check buttons each
-        for row in (1, 2, 4, 5):
+        assert titles[3] == "BrowserPanel"
+        assert [titles[4], titles[5]] == ["QueuePanel", "UtilityPanel"]
+        # Every panel has visibility, flexibility and border controls.
+        for row in range(1, 6):
             checks = [
                 c for c in self._cells(grid, row) if isinstance(c, Gtk.CheckButton)
             ]
-            assert len(checks) == 2
+            assert len(checks) == 3
         prefs.destroy()
 
     def test_preferences_toggles_work(self):
@@ -442,23 +508,146 @@ class TPanelDebugger(PluginTestCase):
                 cells, key=lambda c: grid.child_get_property(c, "left-attach")
             )
 
-        visible, border = checks(1)
+        visible, flexible, border = checks(1)
         assert visible.get_active()
+        assert not flexible.get_active()
         assert not border.get_active()
         border.set_active(True)
         assert self.mod.has_border(top)
+        flexible.set_active(True)
+        assert self.mod.is_flexible(top)
         visible.set_active(False)
         assert not top.container.get_visible()
+        flexible.set_active(False)
+        assert not self.mod.is_flexible(top)
 
-        # the sidebar (row 2) and the queue (row 4) are hidden to begin with
-        for row, panel in [(2, self.window.side_book), (4, self.window.qexpander)]:
-            panel_visible, panel_border = checks(row)
-            assert not panel_visible.get_active()
+        # The sidebar and queue are hidden to begin with; the browser is not.
+        for row, panel in [
+            (2, self.window.sidebar_panel),
+            (3, self.window.browser_panel),
+            (4, self.window.queue_panel),
+        ]:
+            panel_visible, _panel_flexible, panel_border = checks(row)
+            assert panel_visible.get_active() == (row == 3)
             panel_visible.set_active(True)
             assert panel.get_visible()
             panel_border.set_active(True)
             assert self._has_border(panel)
         prefs.destroy()
+
+    def test_flexible_toggles_are_bound_to_their_panel_rows(self):
+        self._show_panels()
+        self.window.queue_panel.set_expanded(True)
+        run_gtk_loop()
+        prefs = self.plugin.PluginPreferences(None)
+        grid = prefs._table
+        stack = self.window.get_child()
+        entries = self._entries()
+        flexible_checks = {}
+        for row, entry in enumerate(entries, start=1):
+            flexible_checks[entry.title] = next(
+                cell
+                for cell in self._cells(grid, row)
+                if isinstance(cell, Gtk.CheckButton)
+                and grid.child_get_property(cell, "left-attach") == 3
+            )
+
+        for check in flexible_checks.values():
+            check.set_active(False)
+        assert not any(stack.is_flexible(entry.slot) for entry in entries)
+
+        for entry in entries:
+            flexible_checks[entry.title].set_active(True)
+            assert {
+                candidate.title
+                for candidate in entries
+                if stack.is_flexible(candidate.slot)
+            } == {entry.title}
+            assert config.getboolean("memory", stack._flex_option(entry.slot))
+            assert any(grip.get_visible() for grip in entry.slot._grips.values())
+            flexible_checks[entry.title].set_active(False)
+            assert not any(stack.is_flexible(candidate.slot) for candidate in entries)
+
+        prefs.destroy()
+
+    def test_flexible_toggle_does_not_change_other_panel_content_height(self):
+        self._show_panels()
+        prefs = self.plugin.PluginPreferences(None)
+        grid = prefs._table
+        stack = self.window.get_child()
+        entries = self._entries()
+        for entry in entries:
+            stack.set_flexible(entry.slot, False)
+        self._ys()
+
+        sidebar_height = self.window.sidebar_panel.get_allocated_height()
+        utility_row = next(
+            row for row, entry in enumerate(entries, start=1)
+            if entry.title == "UtilityPanel"
+        )
+        utility_flexible = next(
+            cell
+            for cell in self._cells(grid, utility_row)
+            if isinstance(cell, Gtk.CheckButton)
+            and grid.child_get_property(cell, "left-attach") == 3
+        )
+        utility_flexible.set_active(True)
+        self._ys()
+
+        assert self.window.sidebar_panel.get_allocated_height() == sidebar_height
+        assert stack.is_flexible(self.window.utility_slot)
+        prefs.destroy()
+
+    def test_resize_grip_tracks_flexible_panels_after_reordering(self):
+        self._show_panels()
+        slot = self._sidebar_slot()
+        browser_slot = self.window.browser_slot
+        assert browser_slot._grips[Gtk.PositionType.BOTTOM].get_visible()
+        assert not slot._grips[Gtk.PositionType.BOTTOM].get_visible()
+
+        browser = self._entry("BrowserPanel")
+        self.mod.move(self.window, browser, -1)
+        assert browser_slot._grips[Gtk.PositionType.TOP].get_visible()
+        assert browser_slot._grips[Gtk.PositionType.BOTTOM].get_visible()
+        assert not slot._grips[Gtk.PositionType.TOP].get_visible()
+        assert not slot._grips[Gtk.PositionType.BOTTOM].get_visible()
+
+    def test_flex_choice_updates_available_resize_edges(self):
+        self._show_panels()
+        stack = self.window.get_child()
+        browser = self.window.browser_slot
+        sidebar_slot = self._sidebar_slot()
+        queue_slot = self._queue_slot()
+        assert browser._grips[Gtk.PositionType.BOTTOM].get_visible()
+        assert not sidebar_slot._grips[Gtk.PositionType.BOTTOM].get_visible()
+
+        stack.set_flexible(browser, False)
+        assert not queue_slot._grips[Gtk.PositionType.TOP].get_visible()
+
+        stack.set_flexible(sidebar_slot, True)
+        assert queue_slot._grips[Gtk.PositionType.TOP].get_visible()
+        assert any(grip.get_visible() for grip in sidebar_slot._grips.values())
+
+        stack.set_flexible(sidebar_slot, False)
+        stack.set_flexible(browser, True)
+
+    def test_adjacent_flexible_slots_share_one_grip(self):
+        self._show_panels()
+        stack = self.window.get_child()
+        sidebar_slot = self._sidebar_slot()
+        queue_slot = self._queue_slot()
+        self.window.queue_panel.set_expanded(True)
+        stack.set_flexible(self.window.browser_slot, False)
+        stack.set_flexible(sidebar_slot, True)
+        stack.set_flexible(queue_slot, True)
+        stack.reorder_child(
+            queue_slot, stack.get_children().index(self.window.browser_slot)
+        )
+        run_gtk_loop()
+
+        assert not sidebar_slot._grips[Gtk.PositionType.BOTTOM].get_visible()
+        assert queue_slot._grips[Gtk.PositionType.TOP].get_visible()
+        assert queue_slot._grips[Gtk.PositionType.BOTTOM].get_visible()
 
     def _has_border(self, widget):
         return self.mod._has_class(widget, self.mod.BORDER_CLASS)
@@ -467,21 +656,17 @@ class TPanelDebugger(PluginTestCase):
         prefs = self.plugin.PluginPreferences(None)
         grid = prefs._table
 
-        # the placeholder gets none, the panels get "up" and "down"
-        assert self._move_buttons(grid, 3) == []
+        # Every panel gets "up" and "down".
         up, down = self._move_buttons(grid, 1)
         assert not up.get_sensitive()  # first
         assert down.get_sensitive()
         up, down = self._move_buttons(grid, 5)
         assert up.get_sensitive()
         assert not down.get_sensitive()  # last
-        # the sidebar and the queue share their place with the content: can't
-        # be moved, and say why
-        for row in (2, 4):
+        for row in (2, 3, 4):
             up, down = self._move_buttons(grid, row)
-            assert not up.get_sensitive()
-            assert not down.get_sensitive()
-            assert "shares its place" in up.get_tooltip_text()
+            assert up.get_sensitive()
+            assert down.get_sensitive()
         prefs.destroy()
 
     def test_preferences_move_rebuilds_list(self):
@@ -490,18 +675,20 @@ class TPanelDebugger(PluginTestCase):
         _up, down = self._move_buttons(prefs._table, 1)
         down.clicked()
 
-        assert self._titles()[3:] == ["TopBar", "StatusBarBox"]
+        assert self._titles()[1:] == [
+            "PlaybackPanel",
+            "BrowserPanel",
+            "QueuePanel",
+            "UtilityPanel",
+        ]
         grid = prefs._table  # a new one
         titles = self._row_titles(grid)
         assert titles[1] == "SidebarPanel"
-        assert titles[2].startswith("Main content")
-        assert [titles[3], titles[4], titles[5]] == [
-            "QueuePanel",
-            "TopBar",
-            "StatusBarBox",
-        ]
-        # TopBar is in the middle of the places now: it can go both ways
-        up, down = self._move_buttons(grid, 4)
+        assert titles[2] == "PlaybackPanel"
+        assert titles[3] == "BrowserPanel"
+        assert [titles[4], titles[5]] == ["QueuePanel", "UtilityPanel"]
+        # PlaybackPanel is in the middle of the places now: it can go both ways
+        up, down = self._move_buttons(grid, 2)
         assert up.get_sensitive()
         assert down.get_sensitive()
         prefs.destroy()

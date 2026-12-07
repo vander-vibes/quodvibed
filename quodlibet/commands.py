@@ -500,10 +500,10 @@ def _queue(app, value):
     value = arg2text(value)
 
     if value.startswith("t"):
-        value = not window.qexpander.get_property("visible")
+        value = not window.queue_panel.get_property("visible")
     else:
         value = value not in ["0", "off", "false"]
-    window.qexpander.set_property("visible", value)
+    window.queue_panel.set_property("visible", value)
 
 
 @registry.register("dump-playlist", optional=1)

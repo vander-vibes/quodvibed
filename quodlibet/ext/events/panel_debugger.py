@@ -12,13 +12,11 @@ panel, draw a border around it, or move it up and down.
 
 Panels are discovered by walking the main window's widget tree, so a new panel
 shows up here as soon as its class is defined in `quodlibet.qltk.panels`.
-Nothing is saved: everything is undone when the plugin is disabled. The one
-exception: the queue is shown or hidden through its own setting, which is
-saved. It is put back to what it was when the plugin is disabled.
+Visibility, borders, and moves are undone when the plugin is disabled.
+Flexibility preferences are saved. The queue is shown or hidden through its
+own setting, which is saved and restored when the plugin is disabled.
 
-Panels that share their place with others, like the sidebar, the main content
-and the queue (they are arranged by the `SidebarPaned` and the `QueuePaned`), can
-be hidden but not moved.
+Every panel has its own place in the main box, so every panel can be moved.
 """
 
 import weakref
@@ -29,19 +27,43 @@ from gi.repository import Gdk, Gtk
 from quodlibet import _, app, util
 from quodlibet.plugins.events import EventPlugin
 from quodlibet.qltk import Icons
+from quodlibet.qltk.panelslot import PanelStack
 
 PANELS_PACKAGE = "quodlibet.qltk.panels"
 
 # The state is kept as style classes on the widgets themselves, so there is
 # nothing to keep in sync, nor to leak, on the Python side.
 BORDER_CLASS = "ql-panel-debug-border"
+BORDER_COLORS = {
+    "BrowserPanel": "#e5484d",
+    "PlaybackPanel": "#3584e4",
+    "SidebarPanel": "#33d17a",
+    "QueuePanel": "#ff7800",
+    "UtilityPanel": "#9141ac",
+}
 HIDDEN_CLASS = "ql-panel-debug-hidden"
 """Was visible, and hidden by us"""
 SHOWN_CLASS = "ql-panel-debug-shown"
 """Was hidden (like the queue, if it is turned off), and shown by us"""
 NO_SHOW_ALL_CLASS = "ql-panel-debug-no-show-all"
 """Had `no_show_all` set before we hid it, and gets it back"""
-BORDER_CSS = b".ql-panel-debug-border { border: 2px solid #e5484d; }"
+
+
+def _border_color_class(panel_name):
+    suffix = panel_name.removesuffix("Panel").lower()
+    return f"{BORDER_CLASS}-{suffix}"
+
+
+BORDER_CSS = "\n".join(
+    [
+        f".{BORDER_CLASS} {{ border: 2px solid #e5484d; }}",
+        *(
+            f".{BORDER_CLASS}.{_border_color_class(type_)} "
+            f"{{ border-color: {color}; }}"
+            for type_, color in BORDER_COLORS.items()
+        ),
+    ]
+).encode()
 
 
 @dataclass
@@ -50,12 +72,11 @@ class Entry:
 
     title: str
     widget: Gtk.Widget
-    """The panel itself (for the placeholder: the content block)"""
+    """The panel itself"""
     container: Gtk.Widget
     """What gets hidden: the panel, or whatever wraps it in the main box"""
-    is_panel: bool
     slot: Gtk.Widget
-    """The child of the main box that it is in. Can hold more than one entry"""
+    """The child of the main box that it is in"""
 
     @property
     def movable(self) -> bool:
@@ -88,36 +109,18 @@ def _find_panel(widget: Gtk.Widget) -> Gtk.Widget | None:
     return None
 
 
-def _entries_in(child: Gtk.Widget, slot: Gtk.Widget, arranged: bool) -> list[Entry]:
-    """The entries in `child`, which is `slot` or part of it.
-
-    `arranged` is if `child` is in a panel that only arranges others."""
-    if isinstance(child, Gtk.Paned) and is_panel(child):
-        # Like the `SidebarPaned` and the `QueuePaned`: look inside
-        return [
-            entry
-            for inner in child.get_children()
-            for entry in _entries_in(inner, slot, True)
-        ]
-
-    if arranged:
-        if is_panel(child):
-            return [Entry(type(child).__name__, child, child, True, slot)]
-        # What is next to the panels, and isn't one (yet): the browsers. Only
-        # listed to show where they are; don't look inside.
-        title = _("Main content (browsers)")
-        return [Entry(title, child, child, False, slot)]
-
-    # A panel may be wrapped in something, like the status bar
+def _entries_in(child: Gtk.Widget, slot: Gtk.Widget) -> list[Entry]:
+    """The entries in `child`, which is `slot` or part of it."""
+    # A panel may be wrapped in something plain, such as a resizable panel in
+    # its `PanelSlot`.
     panel = _find_panel(child)
     if panel is None:
         return []
-    return [Entry(type(panel).__name__, panel, child, True, slot)]
+    return [Entry(type(panel).__name__, panel, child, slot)]
 
 
 def find_entries(window: Gtk.Window) -> list[Entry]:
-    """The panels of the main window in UI order (top to bottom), with a
-    placeholder for the main content block.
+    """The panels of the main window in UI order (top to bottom).
 
     The children of a Gtk.Box are listed in the order they appear on screen,
     also when `pack_start()` and `pack_end()` are mixed."""
@@ -127,7 +130,12 @@ def find_entries(window: Gtk.Window) -> list[Entry]:
 
     entries = []
     for child in root.get_children():
-        entries.extend(_entries_in(child, child, False))
+        found = _entries_in(child, child)
+        if found:
+            entries.extend(found)
+        # The menu bar and widgets that plugins add to the window header are
+        # not panels. Skipping them keeps the list about panels and stops them
+        # from being moved by mistake.
     return entries
 
 
@@ -147,12 +155,26 @@ def has_border(entry: Entry) -> bool:
     return _has_class(entry.widget, BORDER_CLASS)
 
 
+def is_flexible(entry: Entry) -> bool:
+    stack = entry.slot.get_parent()
+    return isinstance(stack, PanelStack) and stack.is_flexible(entry.slot)
+
+
+def set_flexible(entry: Entry, flexible: bool):
+    stack = entry.slot.get_parent()
+    if isinstance(stack, PanelStack):
+        stack.set_flexible(entry.slot, flexible)
+
+
 def set_border(entry: Entry, on: bool):
     context = entry.widget.get_style_context()
     if on:
         context.add_class(BORDER_CLASS)
+        if type(entry.widget).__name__ in BORDER_COLORS:
+            context.add_class(_border_color_class(type(entry.widget).__name__))
     else:
         context.remove_class(BORDER_CLASS)
+        context.remove_class(_border_color_class(type(entry.widget).__name__))
     entry.widget.queue_draw()
 
 
@@ -160,6 +182,13 @@ def set_shown(entry: Entry, shown: bool):
     container = entry.container
     if shown == container.get_visible():
         return
+
+    # A panel can be wrapped in a plain container (a resizable panel in a
+    # `PanelSlot`). Both have to be shown or hidden, or the wrapper would keep
+    # the place of a hidden panel.
+    targets = [container]
+    if entry.widget is not container:
+        targets.append(entry.widget)
 
     context = container.get_style_context()
     if shown:
@@ -171,7 +200,8 @@ def set_shown(entry: Entry, shown: bool):
         else:
             context.add_class(SHOWN_CLASS)
         # Not show_all(): that would also reveal what is hidden inside
-        container.show()
+        for target in targets:
+            target.show()
     else:
         if context.has_class(SHOWN_CLASS):
             context.remove_class(SHOWN_CLASS)
@@ -181,7 +211,8 @@ def set_shown(entry: Entry, shown: bool):
                 context.add_class(NO_SHOW_ALL_CLASS)
             # Stop a `show_all()` further up from bringing it back
             container.set_no_show_all(True)
-        container.hide()
+        for target in reversed(targets):
+            target.hide()
 
 
 _original_order: list[Gtk.Widget] = []
@@ -210,9 +241,8 @@ def can_move(window: Gtk.Window, entry: Entry, offset: int) -> bool:
 def move(window: Gtk.Window, entry: Entry, offset: int) -> bool:
     """Swap `entry` with the one above (offset -1) or below it (offset 1).
 
-    A neighbour that shares its place with others (the main content, with the
-    queue below it) is passed as a whole. Panels never go above the menu bar,
-    as that isn't listed. Returns whether anything moved."""
+    Panels never go above the menu bar, as that isn't listed. Returns whether
+    anything moved."""
     neighbour = _neighbour_slot(window, entry, offset)
     if neighbour is None:
         return False
@@ -241,8 +271,7 @@ def restore_order(window: Gtk.Window):
 def reset(window: Gtk.Window):
     """Undo everything this plugin did to the panels of `window`"""
     for entry in find_entries(window):
-        if entry.is_panel:
-            set_border(entry, False)
+        set_border(entry, False)
         if _has_class(entry.container, HIDDEN_CLASS):
             set_shown(entry, True)
         elif _has_class(entry.container, SHOWN_CLASS):
@@ -309,7 +338,14 @@ class PanelList(Gtk.Box):
     def _build_table(self, entries: list[Entry]) -> Gtk.Grid:
         grid = Gtk.Grid(column_spacing=12, row_spacing=6)
 
-        headers = [_("#"), _("Panel"), _("Visible"), _("Border"), _("Move")]
+        headers = [
+            _("#"),
+            _("Panel"),
+            _("Visible"),
+            _("Flexible"),
+            _("Border"),
+            _("Move"),
+        ]
         for column, text in enumerate(headers):
             header = Gtk.Label(xalign=0)
             header.set_markup(f"<b>{util.escape(text)}</b>")
@@ -322,26 +358,28 @@ class PanelList(Gtk.Box):
             grid.attach(number, 0, row, 1, 1)
             grid.attach(title, 1, row, 1, 1)
 
-            if not entry.is_panel:
-                # A placeholder: no settings, until it becomes a panel
-                title.set_markup(f"<i>{util.escape(entry.title)}</i>")
-                note = Gtk.Label(xalign=0)
-                note.set_markup(f"<i>{util.escape(_('Not a panel yet'))}</i>")
-                note.get_style_context().add_class("dim-label")
-                grid.attach(note, 2, row, 3, 1)
-                continue
-
             title.set_text(entry.title)
 
             visible = Gtk.CheckButton(active=entry.container.get_visible())
             visible.connect("toggled", self._on_visible_toggled, entry)
             grid.attach(visible, 2, row, 1, 1)
 
+            flexible = Gtk.CheckButton(active=is_flexible(entry))
+            flexible.set_tooltip_text(
+                _(
+                    "Absorb spare height; resize this panel against its siblings "
+                    "with its grip"
+                )
+            )
+            flexible.set_sensitive(isinstance(entry.slot.get_parent(), PanelStack))
+            flexible.connect("toggled", self._on_flexible_toggled, entry)
+            grid.attach(flexible, 3, row, 1, 1)
+
             border = Gtk.CheckButton(active=has_border(entry))
             border.connect("toggled", self._on_border_toggled, entry)
-            grid.attach(border, 3, row, 1, 1)
+            grid.attach(border, 4, row, 1, 1)
 
-            grid.attach(self._build_move_buttons(entry), 4, row, 1, 1)
+            grid.attach(self._build_move_buttons(entry), 5, row, 1, 1)
 
         return grid
 
@@ -373,6 +411,9 @@ class PanelList(Gtk.Box):
     def _on_visible_toggled(self, button, entry):
         set_shown(entry, button.get_active())
 
+    def _on_flexible_toggled(self, button, entry):
+        set_flexible(entry, button.get_active())
+
     def _on_border_toggled(self, button, entry):
         set_border(entry, button.get_active())
 
@@ -382,9 +423,9 @@ class PanelDebugger(EventPlugin):
     PLUGIN_NAME = _("Panel Debugger")
     PLUGIN_DESC = _(
         "Lists the panels of the main window, top to bottom. Each panel can be "
-        "hidden, have a border drawn around it, or be moved up and down. For "
-        "debugging and testing. Nothing is saved, and everything is undone when "
-        "the plugin is disabled."
+        "hidden, made flexible, have a border drawn around it, or be moved up "
+        "and down. Flexibility preferences are saved; other changes are undone "
+        "when the plugin is disabled."
     )
     PLUGIN_ICON = Icons.APPLICATION_UTILITIES
 

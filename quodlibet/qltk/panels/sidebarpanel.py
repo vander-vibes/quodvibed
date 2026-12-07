@@ -18,7 +18,8 @@ class SidebarPanel(Notebook):
     """The pages that the plugins add (see `UserInterfacePlugin`).
 
     Hidden as long as there is no page. Where the panel is placed, and how
-    much room it gets, is up to its parent: the `SidebarPaned`.
+    much room it gets, is up to the main window: it packs the panel in a
+    `PanelSlot`.
 
     The pages are made for a column, and some are tall. A strip may be less
     high than they are, and a page that doesn't fit would overflow it and hide

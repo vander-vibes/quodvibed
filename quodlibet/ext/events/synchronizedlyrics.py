@@ -51,6 +51,7 @@ class SynchronizedLyrics(EventPlugin, PluginConfigMixin):
         self._lines: list[tuple[int, str]] = []
         self._timers: list[tuple[int, int]] = []
         self._start_clearing_from = 0
+        self._header = None
         self.textview = None
         self.scrolled_window = None
 
@@ -146,9 +147,17 @@ class SynchronizedLyrics(EventPlugin, PluginConfigMixin):
 
         vb = Gtk.HBox()
         vb.pack_start(self.scrolled_window, True, True, 6)
-        vb.show_all()
-        app.window.get_child().pack_start(vb, False, True, 0)
-        app.window.get_child().reorder_child(vb, 2)
+        self._header = vb
+        if app.window is not None:
+            # Stay below the playback panel wherever the panel is moved.
+            # Other windows do not have the panel, so fall back to the plain
+            # main box.
+            add_header = getattr(app.window, "add_header_widget", None)
+            if add_header is not None:
+                add_header(vb)
+            else:
+                app.window.get_child().pack_start(vb, False, True, 0)
+                vb.show_all()
 
         self._style_lyrics_window()
         self.scrolled_window.show()
@@ -161,9 +170,17 @@ class SynchronizedLyrics(EventPlugin, PluginConfigMixin):
     def disabled(self):
         self._clear_timers()
         GLib.source_remove(self._sync_timer)
-        self.textview.destroy()
+        if self._header is not None:
+            remove_header = getattr(app.window, "remove_header_widget", None)
+            if remove_header is not None:
+                remove_header(self._header)
+            else:
+                parent = self._header.get_parent()
+                if parent is not None:
+                    parent.remove(self._header)
+            self._header.destroy()
+            self._header = None
         self.textview = None
-        self.scrolled_window.destroy()
         self.scrolled_window = None
 
     def _style_lyrics_window(self):

@@ -40,7 +40,7 @@ class UserInterfacePluginHandler(PluginHandler):
     def plugin_enable(self, plugin):
         self.__plugins[plugin.cls] = pl_obj = plugin.get_instance()
         sidebar = pl_obj.create_sidebar()
-        app.window.hide_side_book()
+        app.window.hide_sidebar()
         if sidebar:
             print_d(f"Enabling sidebar for {plugin.cls}")
             self.__sidebars[plugin] = app.window.add_sidebar(sidebar, name=plugin.name)

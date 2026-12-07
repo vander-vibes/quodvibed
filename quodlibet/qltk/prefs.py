@@ -283,7 +283,7 @@ class PreferencesWindow(UniqueWindow):
                         return
                     DURATION.format = model[it][0]
                     app.window.songlist.info.refresh()
-                    app.window.qexpander.refresh()
+                    app.window.queue_panel.refresh()
                     # TODO: refresh info windows ideally too (but see #2019)
 
                 def draw_duration(column, cell, model, it, data):
