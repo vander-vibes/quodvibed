@@ -488,8 +488,8 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
         main_box.pack_start(self.sidebar_slot, False, True, 0)
         main_box.register_panel(self.sidebar_slot)
 
-        # Flexible panels share the remaining height; the default remainder
-        # goes to the browsers, wherever they have been moved to.
+        # One panel takes up the height that the others do not; by default it
+        # is the browser, wherever it has been moved to (see the Panel Debugger).
         self.browser_slot = PanelSlot(
             self.browser_panel,
             "memory",
@@ -498,7 +498,7 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
             takes_share=False,
         )
         main_box.pack_start(self.browser_slot, False, True, 0)
-        main_box.register_panel(self.browser_slot, flexible=True)
+        main_box.register_panel(self.browser_slot, stretch=True)
 
         self.queue_slot = PanelSlot(
             self.queue_panel,

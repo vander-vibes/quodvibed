@@ -487,7 +487,7 @@ class TPanelDebugger(PluginTestCase):
         assert titles[2] == "SidebarPanel"
         assert titles[3] == "BrowserPanel"
         assert [titles[4], titles[5]] == ["QueuePanel", "UtilityPanel"]
-        # Every panel has visibility, flexibility and border controls.
+        # Every panel has visibility, stretch and border controls.
         for row in range(1, 6):
             checks = [
                 c for c in self._cells(grid, row) if isinstance(c, Gtk.CheckButton)
@@ -508,18 +508,20 @@ class TPanelDebugger(PluginTestCase):
                 cells, key=lambda c: grid.child_get_property(c, "left-attach")
             )
 
-        visible, flexible, border = checks(1)
+        visible, stretch, border = checks(1)
         assert visible.get_active()
-        assert not flexible.get_active()
+        assert not stretch.get_active()
         assert not border.get_active()
         border.set_active(True)
         assert self.mod.has_border(top)
-        flexible.set_active(True)
-        assert self.mod.is_flexible(top)
+        stretch.set_active(True)
+        assert self.mod.is_stretch(top)
         visible.set_active(False)
         assert not top.container.get_visible()
-        flexible.set_active(False)
-        assert not self.mod.is_flexible(top)
+        # Only one panel stretches: choosing another takes it from this one.
+        checks(3)[1].set_active(True)
+        assert not self.mod.is_stretch(top)
+        assert self.mod.is_stretch(self._entry("BrowserPanel"))
 
         # The sidebar and queue are hidden to begin with; the browser is not.
         for row, panel in [
@@ -527,7 +529,7 @@ class TPanelDebugger(PluginTestCase):
             (3, self.window.browser_panel),
             (4, self.window.queue_panel),
         ]:
-            panel_visible, _panel_flexible, panel_border = checks(row)
+            panel_visible, _panel_stretch, panel_border = checks(row)
             assert panel_visible.get_active() == (row == 3)
             panel_visible.set_active(True)
             assert panel.get_visible()
@@ -535,7 +537,21 @@ class TPanelDebugger(PluginTestCase):
             assert self._has_border(panel)
         prefs.destroy()
 
-    def test_flexible_toggles_are_bound_to_their_panel_rows(self):
+    def _cell(self, grid, row, column):
+        return next(
+            cell
+            for cell in self._cells(grid, row)
+            if grid.child_get_property(cell, "left-attach") == column
+        )
+
+    def _row_of(self, title):
+        return next(
+            row
+            for row, entry in enumerate(self._entries(), start=1)
+            if entry.title == title
+        )
+
+    def test_stretch_choices_are_bound_to_their_panel_rows(self):
         self._show_panels()
         self.window.queue_panel.set_expanded(True)
         run_gtk_loop()
@@ -543,111 +559,124 @@ class TPanelDebugger(PluginTestCase):
         grid = prefs._table
         stack = self.window.get_child()
         entries = self._entries()
-        flexible_checks = {}
-        for row, entry in enumerate(entries, start=1):
-            flexible_checks[entry.title] = next(
-                cell
-                for cell in self._cells(grid, row)
-                if isinstance(cell, Gtk.CheckButton)
-                and grid.child_get_property(cell, "left-attach") == 3
-            )
-
-        for check in flexible_checks.values():
-            check.set_active(False)
-        assert not any(stack.is_flexible(entry.slot) for entry in entries)
+        radios = {e.title: self._cell(grid, self._row_of(e.title), 3) for e in entries}
+        assert all(isinstance(r, Gtk.RadioButton) for r in radios.values())
+        assert [t for t, r in radios.items() if r.get_active()] == ["BrowserPanel"]
 
         for entry in entries:
-            flexible_checks[entry.title].set_active(True)
-            assert {
-                candidate.title
-                for candidate in entries
-                if stack.is_flexible(candidate.slot)
-            } == {entry.title}
-            assert config.getboolean("memory", stack._flex_option(entry.slot))
-            assert any(grip.get_visible() for grip in entry.slot._grips.values())
-            flexible_checks[entry.title].set_active(False)
-            assert not any(stack.is_flexible(candidate.slot) for candidate in entries)
-
+            radios[entry.title].set_active(True)
+            assert [e.title for e in entries if stack.is_stretch(e.slot)] == [
+                entry.title
+            ]
+            assert config.get("memory", stack.STRETCH_OPTION) == (
+                type(entry.slot.panel).__name__.lower()
+            )
+            assert [t for t, r in radios.items() if r.get_active()] == [entry.title]
         prefs.destroy()
 
-    def test_flexible_toggle_does_not_change_other_panel_content_height(self):
+    def test_changing_what_stretches_does_not_change_other_panels_height(self):
         self._show_panels()
         prefs = self.plugin.PluginPreferences(None)
         grid = prefs._table
         stack = self.window.get_child()
-        entries = self._entries()
-        for entry in entries:
-            stack.set_flexible(entry.slot, False)
         self._ys()
 
         sidebar_height = self.window.sidebar_panel.get_allocated_height()
-        utility_row = next(
-            row for row, entry in enumerate(entries, start=1)
-            if entry.title == "UtilityPanel"
-        )
-        utility_flexible = next(
-            cell
-            for cell in self._cells(grid, utility_row)
-            if isinstance(cell, Gtk.CheckButton)
-            and grid.child_get_property(cell, "left-attach") == 3
-        )
-        utility_flexible.set_active(True)
+        self._cell(grid, self._row_of("UtilityPanel"), 3).set_active(True)
         self._ys()
 
         assert self.window.sidebar_panel.get_allocated_height() == sidebar_height
-        assert stack.is_flexible(self.window.utility_slot)
+        assert stack.is_stretch(self.window.utility_slot)
         prefs.destroy()
 
-    def test_resize_grip_tracks_flexible_panels_after_reordering(self):
+    def test_every_panel_but_the_one_that_stretches_has_a_handle(self):
         self._show_panels()
-        slot = self._sidebar_slot()
-        browser_slot = self.window.browser_slot
-        assert browser_slot._grips[Gtk.PositionType.BOTTOM].get_visible()
-        assert not slot._grips[Gtk.PositionType.BOTTOM].get_visible()
+        self.window.queue_panel.set_expanded(True)
+        run_gtk_loop()
+        stack = self.window.get_child()
+        top, bottom = Gtk.PositionType.TOP, Gtk.PositionType.BOTTOM
+        assert stack.grip_edges(self.window.browser_slot) == ()
+        assert stack.grip_edges(self._sidebar_slot()) == (bottom,)
+        assert stack.grip_edges(self._queue_slot()) == (top,)
 
+        # The handle is on the edge that faces what stretches, wherever that is.
         browser = self._entry("BrowserPanel")
         self.mod.move(self.window, browser, -1)
-        assert browser_slot._grips[Gtk.PositionType.TOP].get_visible()
-        assert browser_slot._grips[Gtk.PositionType.BOTTOM].get_visible()
-        assert not slot._grips[Gtk.PositionType.TOP].get_visible()
-        assert not slot._grips[Gtk.PositionType.BOTTOM].get_visible()
+        assert stack.grip_edges(self.window.browser_slot) == ()
+        assert stack.grip_edges(self._sidebar_slot()) == (top,)
+        assert stack.grip_edges(self._queue_slot()) == (top,)
+        assert stack.grip_edges(self.window.playback_slot) == (bottom,)
 
-    def test_flex_choice_updates_available_resize_edges(self):
+    def test_stretch_choice_updates_available_resize_edges(self):
         self._show_panels()
-        stack = self.window.get_child()
-        browser = self.window.browser_slot
-        sidebar_slot = self._sidebar_slot()
-        queue_slot = self._queue_slot()
-        assert browser._grips[Gtk.PositionType.BOTTOM].get_visible()
-        assert not sidebar_slot._grips[Gtk.PositionType.BOTTOM].get_visible()
-
-        stack.set_flexible(browser, False)
-        assert not queue_slot._grips[Gtk.PositionType.TOP].get_visible()
-
-        stack.set_flexible(sidebar_slot, True)
-        assert queue_slot._grips[Gtk.PositionType.TOP].get_visible()
-        assert any(grip.get_visible() for grip in sidebar_slot._grips.values())
-
-        stack.set_flexible(sidebar_slot, False)
-        stack.set_flexible(browser, True)
-
-    def test_adjacent_flexible_slots_share_one_grip(self):
-        self._show_panels()
-        stack = self.window.get_child()
-        sidebar_slot = self._sidebar_slot()
-        queue_slot = self._queue_slot()
         self.window.queue_panel.set_expanded(True)
-        stack.set_flexible(self.window.browser_slot, False)
-        stack.set_flexible(sidebar_slot, True)
-        stack.set_flexible(queue_slot, True)
-        stack.reorder_child(
-            queue_slot, stack.get_children().index(self.window.browser_slot)
-        )
         run_gtk_loop()
+        stack = self.window.get_child()
+        top, bottom = Gtk.PositionType.TOP, Gtk.PositionType.BOTTOM
+        sidebar_slot = self._sidebar_slot()
+        queue_slot = self._queue_slot()
+        assert stack.grip_edges(sidebar_slot) == (bottom,)
 
-        assert not sidebar_slot._grips[Gtk.PositionType.BOTTOM].get_visible()
-        assert queue_slot._grips[Gtk.PositionType.TOP].get_visible()
-        assert queue_slot._grips[Gtk.PositionType.BOTTOM].get_visible()
+        stack.set_stretch(sidebar_slot)
+        assert stack.grip_edges(sidebar_slot) == ()
+        assert stack.grip_edges(self.window.browser_slot) == (top,)
+        assert stack.grip_edges(queue_slot) == (top,)
+
+        stack.set_stretch(self.window.browser_slot)
+        assert stack.grip_edges(sidebar_slot) == (bottom,)
+
+    def test_a_choice_that_is_not_in_effect_is_shown_as_such(self):
+        self._show_panels()
+        stack = self.window.get_child()
+        self.window.queue_panel.set_expanded(False)
+        run_gtk_loop()
+        prefs = self.plugin.PluginPreferences(None)
+        grid = prefs._table
+        row = self._row_of("QueuePanel")
+        radio = self._cell(grid, row, 3)
+        assert not radio.get_inconsistent()
+
+        # Set to stretch, but a collapsed queue has nothing to stretch.
+        radio.set_active(True)
+        assert stack.is_stretch(self.window.queue_slot)
+        assert not stack.is_stretch_active(self.window.queue_slot)
+        assert radio.get_active()
+        assert radio.get_inconsistent()
+        assert "cannot now" in radio.get_tooltip_text()
+        # The browser does it meanwhile, and says so.
+        browser_row = self._row_of("BrowserPanel")
+        assert self._cell(grid, browser_row, 6).get_text().endswith("*")
+        assert "does because" in self._cell(grid, browser_row, 3).get_tooltip_text()
+
+        # No rebuild is needed to follow it.
+        self.window.queue_panel.set_expanded(True)
+        run_gtk_loop()
+        assert prefs._table is grid
+        assert radio.get_active()
+        assert not radio.get_inconsistent()
+        assert not self._cell(grid, browser_row, 6).get_text().endswith("*")
+        prefs.destroy()
+
+    def test_handles_column_follows_the_layout(self):
+        self._show_panels()
+        self.window.queue_panel.set_expanded(True)
+        run_gtk_loop()
+        stack = self.window.get_child()
+        prefs = self.plugin.PluginPreferences(None)
+        grid = prefs._table
+
+        def shown(title):
+            return self._cell(grid, self._row_of(title), 6).get_text()
+
+        assert shown("BrowserPanel") == "–"
+        assert shown("SidebarPanel") == "▼"
+        assert shown("QueuePanel") == "▲"
+
+        stack.set_stretch(self._sidebar_slot())
+        run_gtk_loop()
+        assert shown("SidebarPanel") == "–"
+        assert shown("BrowserPanel") == "▲"
+        prefs.destroy()
 
     def _has_border(self, widget):
         return self.mod._has_class(widget, self.mod.BORDER_CLASS)

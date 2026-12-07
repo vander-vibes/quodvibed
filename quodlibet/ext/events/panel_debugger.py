@@ -13,7 +13,7 @@ panel, draw a border around it, or move it up and down.
 Panels are discovered by walking the main window's widget tree, so a new panel
 shows up here as soon as its class is defined in `quodlibet.qltk.panels`.
 Visibility, borders, and moves are undone when the plugin is disabled.
-Flexibility preferences are saved. The queue is shown or hidden through its
+Which panel stretches is saved. The queue is shown or hidden through its
 own setting, which is saved and restored when the plugin is disabled.
 
 Every panel has its own place in the main box, so every panel can be moved.
@@ -155,15 +155,42 @@ def has_border(entry: Entry) -> bool:
     return _has_class(entry.widget, BORDER_CLASS)
 
 
-def is_flexible(entry: Entry) -> bool:
+def is_stretch(entry: Entry) -> bool:
     stack = entry.slot.get_parent()
-    return isinstance(stack, PanelStack) and stack.is_flexible(entry.slot)
+    return isinstance(stack, PanelStack) and stack.is_stretch(entry.slot)
 
 
-def set_flexible(entry: Entry, flexible: bool):
+def stretch_status(entry: Entry) -> str:
+    """How the "Stretch" choice really works out for this panel.
+
+    "on": it is the one that stretches. "idle": it is set to, but cannot now
+    (a collapsed queue has nothing to stretch). "fallback": it is not set to,
+    but stretches because the one that is cannot. "off": it does not.
+    """
+    stack = entry.slot.get_parent()
+    if not isinstance(stack, PanelStack):
+        return "off"
+    if stack.is_stretch(entry.slot):
+        return "on" if stack.is_stretch_active(entry.slot) else "idle"
+    return "fallback" if stack.is_fallback_stretch(entry.slot) else "off"
+
+
+def grip_text(entry: Entry) -> str:
+    """The edges of the panel that have a resize handle now, as arrows."""
+    stack = entry.slot.get_parent()
+    if not isinstance(stack, PanelStack):
+        return "–"
+    edges = stack.grip_edges(entry.slot)
+    text = ("▲" if Gtk.PositionType.TOP in edges else "") + (
+        "▼" if Gtk.PositionType.BOTTOM in edges else ""
+    )
+    return text or "–"
+
+
+def set_stretch(entry: Entry):
     stack = entry.slot.get_parent()
     if isinstance(stack, PanelStack):
-        stack.set_flexible(entry.slot, flexible)
+        stack.set_stretch(entry.slot)
 
 
 def set_border(entry: Entry, on: bool):
@@ -286,6 +313,9 @@ class PanelList(Gtk.Box):
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self._plugin_cls = plugin_cls
         self._table = None
+        self._rows = []
+        self._stack = None
+        self._stack_handler = 0
 
         self._hint = Gtk.Label(
             label=_("Enable this plugin to change these settings."), xalign=0
@@ -311,9 +341,58 @@ class PanelList(Gtk.Box):
         self._body.pack_end(buttons, False, True, 0)
 
         plugin_cls._views.add(self)
-        self.connect("destroy", lambda *args: plugin_cls._views.discard(self))
+        self.connect("destroy", self._on_destroy)
         self.refresh()
         self.show_all()
+
+    def _on_destroy(self, *args):
+        self._plugin_cls._views.discard(self)
+        self._watch(None)
+
+    def _watch(self, stack):
+        """Follow `stack` for changes that are not made from this table."""
+        if self._stack is stack:
+            return
+        if self._stack is not None and self._stack_handler:
+            self._stack.disconnect(self._stack_handler)
+        self._stack = stack
+        self._stack_handler = (
+            stack.connect("layout-changed", self._on_layout_changed)
+            if stack is not None
+            else 0
+        )
+
+    def _on_layout_changed(self, _stack):
+        self._update_status()
+
+    def _update_status(self):
+        """Show what the choice and the handles really are, without a rebuild."""
+        tips = {
+            "on": _("Takes up the height that the other panels do not"),
+            "idle": _(
+                "Set to take up the spare height, but it cannot now: it has "
+                "nothing to stretch (for example, a collapsed queue)"
+            ),
+            "fallback": _(
+                "Not set to take up the spare height, but it does because "
+                "the panel that is set to cannot"
+            ),
+            "off": _("Keeps the height it was given"),
+        }
+        for entry, stretch, handler, handles in self._rows:
+            status = stretch_status(entry)
+            stretch.handler_block(handler)
+            stretch.set_active(is_stretch(entry))
+            stretch.handler_unblock(handler)
+            stretch.set_inconsistent(status == "idle")
+            stretch.set_tooltip_text(tips[status])
+            text = grip_text(entry)
+            handles.set_text(text + (" *" if status == "fallback" else ""))
+            handles.set_tooltip_text(
+                _("Edge of the panel with a resize handle: ▲ top, ▼ bottom")
+                if text != "–"
+                else _("No resize handle: this is the panel that stretches")
+            )
 
     def refresh(self):
         """Rebuild the table from the current state of the window"""
@@ -323,6 +402,7 @@ class PanelList(Gtk.Box):
         if self._table is not None:
             self._table.destroy()
             self._table = None
+        self._rows = []
 
         window = app.window
         self._restore.set_sensitive(window is not None and has_moved())
@@ -334,6 +414,9 @@ class PanelList(Gtk.Box):
         self._table = table
         self._body.pack_start(table, False, True, 0)
         table.show_all()
+        parent = entries[0].slot.get_parent() if entries else None
+        self._watch(parent if isinstance(parent, PanelStack) else None)
+        self._update_status()
 
     def _build_table(self, entries: list[Entry]) -> Gtk.Grid:
         grid = Gtk.Grid(column_spacing=12, row_spacing=6)
@@ -342,15 +425,17 @@ class PanelList(Gtk.Box):
             _("#"),
             _("Panel"),
             _("Visible"),
-            _("Flexible"),
+            _("Stretch"),
             _("Border"),
             _("Move"),
+            _("Handles"),
         ]
         for column, text in enumerate(headers):
             header = Gtk.Label(xalign=0)
             header.set_markup(f"<b>{util.escape(text)}</b>")
             grid.attach(header, column, 0, 1, 1)
 
+        group = None
         for row, entry in enumerate(entries, start=1):
             number = Gtk.Label(label=str(row), xalign=1)
             title = Gtk.Label(xalign=0, hexpand=True)
@@ -364,22 +449,22 @@ class PanelList(Gtk.Box):
             visible.connect("toggled", self._on_visible_toggled, entry)
             grid.attach(visible, 2, row, 1, 1)
 
-            flexible = Gtk.CheckButton(active=is_flexible(entry))
-            flexible.set_tooltip_text(
-                _(
-                    "Absorb spare height; resize this panel against its siblings "
-                    "with its grip"
-                )
-            )
-            flexible.set_sensitive(isinstance(entry.slot.get_parent(), PanelStack))
-            flexible.connect("toggled", self._on_flexible_toggled, entry)
-            grid.attach(flexible, 3, row, 1, 1)
+            stretch = Gtk.RadioButton.new_from_widget(group)
+            group = group or stretch
+            stretch.set_active(is_stretch(entry))
+            stretch.set_sensitive(isinstance(entry.slot.get_parent(), PanelStack))
+            handler = stretch.connect("toggled", self._on_stretch_toggled, entry)
+            grid.attach(stretch, 3, row, 1, 1)
 
             border = Gtk.CheckButton(active=has_border(entry))
             border.connect("toggled", self._on_border_toggled, entry)
             grid.attach(border, 4, row, 1, 1)
 
             grid.attach(self._build_move_buttons(entry), 5, row, 1, 1)
+
+            handles = Gtk.Label(xalign=0.5)
+            grid.attach(handles, 6, row, 1, 1)
+            self._rows.append((entry, stretch, handler, handles))
 
         return grid
 
@@ -411,8 +496,9 @@ class PanelList(Gtk.Box):
     def _on_visible_toggled(self, button, entry):
         set_shown(entry, button.get_active())
 
-    def _on_flexible_toggled(self, button, entry):
-        set_flexible(entry, button.get_active())
+    def _on_stretch_toggled(self, button, entry):
+        if button.get_active():
+            set_stretch(entry)
 
     def _on_border_toggled(self, button, entry):
         set_border(entry, button.get_active())
@@ -423,9 +509,10 @@ class PanelDebugger(EventPlugin):
     PLUGIN_NAME = _("Panel Debugger")
     PLUGIN_DESC = _(
         "Lists the panels of the main window, top to bottom. Each panel can be "
-        "hidden, made flexible, have a border drawn around it, or be moved up "
-        "and down. Flexibility preferences are saved; other changes are undone "
-        "when the plugin is disabled."
+        "hidden, have a border drawn around it, or be moved up and down, and one "
+        "of them takes up the height that the others do not. Which one is saved; "
+        "other changes are undone when the plugin is disabled. Every panel but "
+        "that one has a handle for resizing it."
     )
     PLUGIN_ICON = Icons.APPLICATION_UTILITIES
 

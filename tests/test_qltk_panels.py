@@ -5,6 +5,7 @@
 # the Free Software Foundation; either version 2 of the License, or
 # (at your option) any later version.
 
+import random
 import time
 from types import SimpleNamespace
 from unittest import mock
@@ -663,9 +664,9 @@ class TQueuePanelInWindow(TestCase):
 
         assert window.get_allocated_height() <= initial_height
 
-    def test_queue_grip_uses_flexible_panels_on_its_side(self):
+    def test_queue_grip_resizes_against_the_stretch_panel(self):
         window = app.window
-        window.set_default_size(600, 480)
+        window.set_default_size(600, 900)
         window.add_sidebar(Gtk.Label(label="side"), "Side")
         window.queue_panel.set_visible(True)
         window.queue_panel.set_expanded(True)
@@ -673,8 +674,7 @@ class TQueuePanelInWindow(TestCase):
         pump()
 
         root = window.get_child()
-        root.set_flexible(window.browser_slot, False)
-        root.set_flexible(window.sidebar_slot, True)
+        root.set_stretch(window.sidebar_slot)
         pump()
         slot = window.queue_slot
         assert slot._grips[Gtk.PositionType.TOP].get_visible()
@@ -712,20 +712,23 @@ class TQueuePanelInWindow(TestCase):
         )
         assert abs(committed_bottom - bottom_after) <= 1
 
-        root.set_flexible(window.sidebar_slot, False)
-        root.set_flexible(window.browser_slot, True)
+        root.set_stretch(window.browser_slot)
         pump()
         children = root.get_children()
         root.reorder_child(
             slot, children.index(window.browser_slot)
         )
         pump()
-        resize_slot = window.browser_slot
-        assert resize_slot._grips[Gtk.PositionType.TOP].get_visible()
+        # Now the queue is above the stretch panel: its handle is on its bottom
+        # edge, and the browser has none.
+        resize_slot = slot
+        assert not window.browser_slot._grips[Gtk.PositionType.TOP].get_visible()
+        assert resize_slot._grips[Gtk.PositionType.BOTTOM].get_visible()
+        assert not resize_slot._grips[Gtk.PositionType.TOP].get_visible()
         top_before = slot.translate_coordinates(window, 0, 0)[1]
         slot_height_before = slot.get_allocated_height()
         browser_before = window.browser_panel.get_allocated_height()
-        top = resize_slot._grips[Gtk.PositionType.TOP]
+        top = resize_slot._grips[Gtk.PositionType.BOTTOM]
         assert resize_slot._on_press(top, SimpleNamespace(button=1, y_root=100))
         assert resize_slot._on_motion(top, SimpleNamespace(y_root=90))
         pump()
@@ -766,15 +769,14 @@ class TQueuePanelInWindow(TestCase):
         assert slot.get_allocated_height() > compact_height
         assert slot._on_release(slot._grip, SimpleNamespace(button=1, y_root=80))
 
-    def test_utility_flex_resizes_linearly_from_its_own_grip(self):
+    def test_utility_resizes_linearly_from_its_own_grip(self):
         window = app.window
         window.set_default_size(700, 900)
         window.add_sidebar(Gtk.Label(label="side"), "Side")
         window.show_all()
         pump()
         stack = window.get_child()
-        stack.set_flexible(window.browser_slot, False)
-        stack.set_flexible(window.utility_slot, True)
+        stack.set_stretch(window.browser_slot)
         pump()
 
         slot = window.utility_slot
@@ -909,6 +911,273 @@ class TQueuePanelInWindow(TestCase):
     def test_refresh(self):
         """Used by the preferences after the time format has changed"""
         app.window.queue_panel.refresh()
+
+
+class TPanelStackResizing(TestCase):
+    """Handles, dragging and the stretch panel, in the real main window"""
+
+    NAMES = ("playback", "sidebar", "browser", "queue", "utility")
+
+    def setUp(self):
+        config.init()
+        init_fake_app()
+        window = app.window
+        window.set_default_size(700, 900)
+        window.add_sidebar(Gtk.Label(label="side"), "Side")
+        window.queue_panel.set_visible(True)
+        window.show_all()
+        pump()
+        self.window = window
+        self.stack = window.get_child()
+
+    def tearDown(self):
+        destroy_fake_app()
+        config.quit()
+
+    def _slot(self, name):
+        return getattr(self.window, name + "_slot")
+
+    def _heights(self):
+        return {n: self._slot(n).get_allocated_height() for n in self.NAMES}
+
+    def _slots(self):
+        return [c for c in self.stack.get_children() if isinstance(c, PanelSlot)]
+
+    def _drag(self, slot, edge, delta):
+        """Drag the handle by `delta` pixels (negative: up) and let go."""
+        assert self.stack.begin_resize(slot, edge)
+        state = self.stack._resize_state
+        sign = 1 if edge == Gtk.PositionType.BOTTOM else -1
+        self.stack.resize_slot(slot, edge, state["start"] + sign * delta)
+        pump()
+        during = dict(self.stack._last_heights)
+        slot._dragged = True
+        self.stack.commit_resize(slot)
+        pump()
+        return during
+
+    def _filled(self):
+        total = sum(
+            c.get_allocated_height()
+            for c in self.stack.get_children()
+            if c.get_visible()
+        )
+        return abs(total - self.stack.get_allocated_height()) <= 1
+
+    def test_the_browser_stretches_by_default(self):
+        assert self.stack.is_stretch(self.window.browser_slot)
+        assert self.stack.is_stretch_active(self.window.browser_slot)
+        assert not self.stack.is_fallback_stretch(self.window.browser_slot)
+
+    def test_every_panel_but_the_stretch_one_has_the_handle_that_faces_it(self):
+        for expanded in (False, True):
+            self.window.queue_panel.set_expanded(expanded)
+            pump()
+            children = self.stack.get_children()
+            stretch = children.index(self.window.browser_slot)
+            for child in self._slots():
+                edges = self.stack.grip_edges(child)
+                if child is self.window.browser_slot:
+                    assert edges == ()
+                elif children.index(child) < stretch:
+                    assert edges == (Gtk.PositionType.BOTTOM,), (child, expanded)
+                else:
+                    assert edges == (Gtk.PositionType.TOP,), (child, expanded)
+
+    def test_the_queue_has_its_own_handle_collapsed_or_not(self):
+        for expanded in (False, True):
+            self.window.queue_panel.set_expanded(expanded)
+            pump()
+            assert self.stack.grip_edges(self.window.queue_slot) == (
+                Gtk.PositionType.TOP,
+            )
+
+    def test_a_drag_changes_only_the_dragged_panel_and_the_stretch_panel(self):
+        self.window.queue_panel.set_expanded(True)
+        pump()
+        menu = self.stack.get_children()[0]
+        for name in self.NAMES:
+            slot = self._slot(name)
+            for edge in self.stack.grip_edges(slot):
+                before = dict(self.stack._last_heights)
+                menu_before = menu.get_allocated_height()
+                sign = 1 if edge == Gtk.PositionType.BOTTOM else -1
+                assert self.stack.begin_resize(slot, edge)
+                state = self.stack._resize_state
+                self.stack.resize_slot(slot, edge, state["start"] + sign * 25)
+                during = state["heights"]
+                changed = {c for c in during if during[c] != before[c]}
+                assert changed <= {slot, self.window.browser_slot}, name
+                assert sum(during.values()) == sum(before.values()), name
+                pump()
+                assert menu.get_allocated_height() == menu_before
+                self.stack.cancel_resize(slot)
+                pump()
+
+    def test_a_drag_only_saves_the_dragged_panel(self):
+        self.window.queue_panel.set_expanded(True)
+        pump()
+        for option in ("playback_panel_share", "utility_panel_share"):
+            assert not config.has_option("memory", option)
+        self._drag(self.window.sidebar_slot, Gtk.PositionType.BOTTOM, 40)
+        assert config.has_option("memory", "sidebar_panel_position")
+        for option in ("playback_panel_share", "utility_panel_share"):
+            assert not config.has_option("memory", option), option
+        assert not config.has_option("memory", "browser_panel_share")
+
+    def test_a_panel_cannot_take_more_than_the_stretch_panel_can_give(self):
+        slot = self.window.queue_slot
+        self.window.queue_panel.set_expanded(True)
+        pump()
+        edge = Gtk.PositionType.TOP
+        assert self.stack.begin_resize(slot, edge)
+        self.stack.resize_slot(slot, edge, 100000)
+        pump()
+        browser = self.window.browser_slot
+        assert self.stack._resize_state["heights"][browser] == browser._minimum_height()
+        self.stack.cancel_resize(slot)
+
+    def test_a_drag_down_to_its_title_is_allowed_for_every_panel(self):
+        for name in self.NAMES:
+            slot = self._slot(name)
+            for edge in self.stack.grip_edges(slot):
+                assert self.stack.begin_resize(slot, edge)
+                self.stack.resize_slot(slot, edge, -100000)
+                heights = self.stack._resize_state["heights"]
+                assert heights[slot] == slot._minimum_height()
+                self.stack.cancel_resize(slot)
+
+    def test_the_stretch_choice_is_saved_and_moves_the_handles(self):
+        self.stack.set_stretch(self.window.sidebar_slot)
+        pump()
+        assert config.get("memory", "panel_stretch") == "sidebarpanel"
+        assert self.stack.is_stretch(self.window.sidebar_slot)
+        assert not self.stack.is_stretch(self.window.browser_slot)
+        assert self.stack.grip_edges(self.window.sidebar_slot) == ()
+        # The browser is below it now, so its handle is on top.
+        assert self.stack.grip_edges(self.window.browser_slot) == (
+            Gtk.PositionType.TOP,
+        )
+        assert self.stack.grip_edges(self.window.playback_slot) == (
+            Gtk.PositionType.BOTTOM,
+        )
+        assert self._filled()
+
+    def test_the_window_is_filled_when_the_stretch_panel_is_hidden(self):
+        self.window.browser_slot.set_visible(False)
+        pump()
+        assert self._filled()
+        fallback = max(
+            (s for s in self._slots() if s.get_visible()), key=lambda s: s._fraction
+        )
+        assert self.stack.is_fallback_stretch(fallback)
+        assert self.stack.is_stretch(self.window.browser_slot)
+
+    def test_a_collapsed_queue_that_is_set_to_stretch_leaves_it_to_another(self):
+        self.stack.set_stretch(self.window.queue_slot)
+        self.window.queue_panel.set_expanded(False)
+        pump()
+        queue = self.window.queue_slot
+        assert self.stack.is_stretch(queue)
+        assert not self.stack.is_stretch_active(queue)
+        assert self.stack.is_fallback_stretch(self.window.browser_slot)
+        assert self._filled()
+        self.window.queue_panel.set_expanded(True)
+        pump()
+        assert self.stack.is_stretch_active(queue)
+        assert self.stack.grip_edges(queue) == ()
+        assert self._filled()
+
+    def test_layout_changed_is_emitted_when_what_is_in_effect_changes(self):
+        seen = []
+        self.stack.connect("layout-changed", lambda *args: seen.append(1))
+        self.stack.set_stretch(self.window.sidebar_slot)
+        assert seen
+        del seen[:]
+        self.window.queue_slot.set_visible(False)
+        assert seen
+
+    def test_a_slot_does_not_ask_for_its_last_height_as_a_minimum(self):
+        # Otherwise that would be the window's minimum height too.
+        for child in self._slots():
+            if child.get_visible():
+                minimum, natural = child.get_preferred_height()
+                assert minimum == child._box.get_preferred_height()[0]
+                assert natural >= minimum
+        minimum, _natural = self.stack.get_preferred_height()
+        assert minimum < self.stack.get_allocated_height()
+
+    def test_the_window_can_be_made_smaller_in_one_step(self):
+        self.window.resize(700, 900)
+        pump()
+        self.window.resize(700, 500)
+        pump()
+        assert self.window.get_allocated_height() <= 520
+
+    def test_the_layout_holds_whatever_is_done_to_the_panels(self):
+        rng = random.Random(7)
+        slots = self._slots()
+        for step in range(60):
+            action = rng.choice(
+                ["drag", "drag", "stretch", "hide", "show", "queue", "move"]
+            )
+            shown = [s for s in slots if s.get_visible()]
+            if action == "drag" and shown:
+                slot = rng.choice(shown)
+                edges = self.stack.grip_edges(slot)
+                if edges:
+                    edge = edges[0]
+                    if self.stack.begin_resize(slot, edge):
+                        self.stack.resize_slot(slot, edge, rng.randint(-50, 700))
+                        pump()
+                        slot._dragged = True
+                        self.stack.commit_resize(slot)
+            elif action == "drag":
+                pass
+            elif action == "stretch":
+                self.stack.set_stretch(rng.choice(slots))
+            elif action == "hide":
+                rng.choice(slots).set_visible(False)
+            elif action == "show":
+                rng.choice(slots).set_visible(True)
+            elif action == "queue":
+                panel = self.window.queue_panel
+                panel.set_expanded(not panel.get_expanded())
+            else:
+                order = self.stack.get_children()
+                self.stack.reorder_child(rng.choice(slots), rng.randrange(len(order)))
+            pump()
+            self._check_invariants(step, action)
+
+    def _check_invariants(self, step, action):
+        context = (step, action)
+        visible = [c for c in self.stack.get_children() if c.get_visible()]
+        slots = [c for c in visible if isinstance(c, PanelSlot)]
+        # Nothing is smaller than it can be, and unless every panel left is a
+        # collapsed one, which has nothing to stretch, the stack is filled.
+        can_stretch = [s for s in slots if s._can_stretch()]
+        if can_stretch:
+            assert self._filled(), context
+        for slot in slots:
+            assert slot.get_allocated_height() >= slot._minimum_height() - 1, context
+        # Exactly one panel stretches; it has no handle, and everything else has
+        # one handle, on the edge that faces it.
+        stretch = [s for s in slots if self.stack.is_stretch_active(s)]
+        assert len(stretch) == (1 if can_stretch else 0), context
+        if not stretch:
+            return
+        for slot in slots:
+            edges = self.stack.grip_edges(slot)
+            if slot is stretch[0]:
+                assert edges == (), context
+            elif len(slots) > 1:
+                assert len(edges) == 1, context
+                above = visible.index(slot) < visible.index(stretch[0])
+                assert edges == (
+                    (Gtk.PositionType.BOTTOM,) if above else (Gtk.PositionType.TOP,)
+                ), context
+                # and it can be used
+                assert self.stack._resize_donor(slot, edges[0]) is stretch[0], context
 
 
 class FakeSidebarPlugin:
