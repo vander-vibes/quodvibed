@@ -215,9 +215,28 @@ class PanelSlot(Gtk.Bin):
 
         return self._fraction
 
+    def set_panel_visible(self, visible):
+        """Show or hide the panel, unless it is the selected stretch panel."""
+        visible = bool(visible)
+        stack = self.get_parent()
+        if (
+            not visible
+            and isinstance(stack, PanelStack)
+            and stack.is_stretch(self)
+        ):
+            return False
+        if self.panel.get_visible() == visible and self.get_visible() == visible:
+            return True
+        if visible:
+            self.panel.show()
+            self.show()
+        else:
+            self.panel.hide()
+            self.hide()
+        return True
+
     def set_fraction(self, fraction, save=True):
         """Set the panel's share of the parent's height, [0..1]."""
-
         fraction = min(1.0, max(0.0, fraction))
         self._fraction = fraction
         if save:
@@ -521,9 +540,9 @@ class PanelStack(Gtk.Box):
     resizes the panel it is on. The stretch panel is resized through the
     handles of its neighbours.
 
-    Which panel stretches is a preference (see `set_stretch()`). If that panel
-    is hidden, or cannot (a collapsed queue has nothing to stretch), the panel
-    with the largest share does it instead (`is_fallback_stretch()`).
+    Which panel stretches is a preference (see `set_stretch()`). It is kept
+    visible and expanded if it can collapse, so another panel never takes over
+    as the absorber.
 
     What is not a panel (a menu bar, a header widget) is never resized.
 
@@ -547,6 +566,7 @@ class PanelStack(Gtk.Box):
         self._applied_state = None
         self._applied_key = None
         self._grip_source = 0
+        self._enforcing_stretch = False
         self.connect("destroy", self._on_destroy)
 
     def _on_destroy(self, _widget):
@@ -568,8 +588,11 @@ class PanelStack(Gtk.Box):
             self._default_stretch = widget
         widget.connect("notify::visible", self._on_child_changed)
         widget.connect("child-notify::position", self._on_child_changed)
-        if isinstance(widget, PanelSlot) and widget.panel.find_property("expanded"):
-            widget.panel.connect("notify::expanded", self._on_child_changed)
+        if isinstance(widget, PanelSlot):
+            widget.panel.connect("notify::visible", self._on_panel_changed, widget)
+            if widget.panel.find_property("expanded"):
+                widget.panel.connect("notify::expanded", self._on_panel_changed, widget)
+            self._ensure_stretch_available(widget)
         self._update_grips()
         self.queue_resize()
 
@@ -588,11 +611,12 @@ class PanelStack(Gtk.Box):
         return widget is not None and widget is self.get_stretch()
 
     def set_stretch(self, widget):
-        """Make the panel the one that takes up the spare height, and save it."""
+        """Make the panel the only one that takes up spare height, and save it."""
         if widget not in self._panels:
             raise ValueError("Widget is not registered in this panel stack")
         self._resize_state = None
         config.set(self.CONFIG_SECTION, self.STRETCH_OPTION, self._panel_name(widget))
+        self._ensure_stretch_available(widget)
         self._update_grips()
         self.queue_resize()
 
@@ -605,21 +629,14 @@ class PanelStack(Gtk.Box):
 
     def _effective_stretch(self):
         """The panel that takes up the spare height right now."""
-        slots = [slot for slot in self._slots() if slot._can_stretch()]
         wanted = self.get_stretch()
-        if wanted in slots:
+        if wanted in self._slots() and wanted._can_stretch():
             return wanted
-        # The panel that asks for the most (not the one that is the tallest, as
-        # that follows what this very choice gives it) keeps the window filled.
-        return max(slots, key=lambda slot: slot._fraction, default=None)
+        return None
 
     def is_stretch_active(self, widget):
         """If the panel takes up the spare height right now."""
         return widget is not None and widget is self._effective_stretch()
-
-    def is_fallback_stretch(self, widget):
-        """If the panel stretches only because the one that is set to cannot."""
-        return self.is_stretch_active(widget) and not self.is_stretch(widget)
 
     def reorder_child(self, child, position):
         self._resize_state = None
@@ -627,7 +644,34 @@ class PanelStack(Gtk.Box):
         self._update_grips()
         self.queue_resize()
 
-    def _on_child_changed(self, _widget, _pspec):
+    def _ensure_stretch_available(self, slot):
+        if (
+            self._enforcing_stretch
+            or not isinstance(slot, PanelSlot)
+            or slot is not self.get_stretch()
+        ):
+            return
+
+        self._enforcing_stretch = True
+        try:
+            panel = slot.panel
+            if not panel.get_visible():
+                panel.set_visible(True)
+            if not slot.get_visible():
+                slot.set_visible(True)
+            if not slot._can_stretch():
+                if slot._on_expand is not None:
+                    slot._on_expand()
+                elif panel.find_property("expanded") is not None:
+                    panel.set_expanded(True)
+        finally:
+            self._enforcing_stretch = False
+
+    def _on_panel_changed(self, _panel, pspec, slot):
+        self._on_child_changed(slot, pspec)
+
+    def _on_child_changed(self, widget, _pspec):
+        self._ensure_stretch_available(widget)
         self._resize_state = None
         self._update_grips()
         self.queue_resize()

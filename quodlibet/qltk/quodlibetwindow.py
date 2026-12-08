@@ -516,7 +516,9 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
         main_box.register_panel(self.queue_slot)
 
         play_order = PlayOrderWidget(self.songlist.model, player)
-        self.utility_panel = UtilityPanel(play_order, self.queue_panel)
+        self.utility_panel = UtilityPanel(
+            play_order, self.queue_panel, self.queue_slot
+        )
         self.utility_panel.show_all()
         self.order = play_order
         self.status_bar = self.utility_panel.status_bar

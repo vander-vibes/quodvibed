@@ -27,7 +27,7 @@ from gi.repository import Gdk, Gtk
 from quodlibet import _, app, util
 from quodlibet.plugins.events import EventPlugin
 from quodlibet.qltk import Icons
-from quodlibet.qltk.panelslot import PanelStack
+from quodlibet.qltk.panelslot import PanelSlot, PanelStack
 
 PANELS_PACKAGE = "quodlibet.qltk.panels"
 
@@ -161,18 +161,13 @@ def is_stretch(entry: Entry) -> bool:
 
 
 def stretch_status(entry: Entry) -> str:
-    """How the "Stretch" choice really works out for this panel.
-
-    "on": it is the one that stretches. "idle": it is set to, but cannot now
-    (a collapsed queue has nothing to stretch). "fallback": it is not set to,
-    but stretches because the one that is cannot. "off": it does not.
-    """
+    """Whether this panel is the selected absorber."""
     stack = entry.slot.get_parent()
     if not isinstance(stack, PanelStack):
         return "off"
     if stack.is_stretch(entry.slot):
         return "on" if stack.is_stretch_active(entry.slot) else "idle"
-    return "fallback" if stack.is_fallback_stretch(entry.slot) else "off"
+    return "off"
 
 
 def grip_text(entry: Entry) -> str:
@@ -208,14 +203,9 @@ def set_border(entry: Entry, on: bool):
 def set_shown(entry: Entry, shown: bool):
     container = entry.container
     if shown == container.get_visible():
-        return
-
-    # A panel can be wrapped in a plain container (a resizable panel in a
-    # `PanelSlot`). Both have to be shown or hidden, or the wrapper would keep
-    # the place of a hidden panel.
-    targets = [container]
-    if entry.widget is not container:
-        targets.append(entry.widget)
+        return True
+    if not shown and is_stretch(entry):
+        return False
 
     context = container.get_style_context()
     if shown:
@@ -226,9 +216,6 @@ def set_shown(entry: Entry, shown: bool):
             context.remove_class(NO_SHOW_ALL_CLASS)
         else:
             context.add_class(SHOWN_CLASS)
-        # Not show_all(): that would also reveal what is hidden inside
-        for target in targets:
-            target.show()
     else:
         if context.has_class(SHOWN_CLASS):
             context.remove_class(SHOWN_CLASS)
@@ -238,8 +225,19 @@ def set_shown(entry: Entry, shown: bool):
                 context.add_class(NO_SHOW_ALL_CLASS)
             # Stop a `show_all()` further up from bringing it back
             container.set_no_show_all(True)
+    if isinstance(entry.slot, PanelSlot):
+        return entry.slot.set_panel_visible(shown)
+
+    targets = [container]
+    if entry.widget is not container:
+        targets.append(entry.widget)
+    if shown:
+        for target in targets:
+            target.show()
+    else:
         for target in reversed(targets):
             target.hide()
+    return True
 
 
 _original_order: list[Gtk.Widget] = []
@@ -371,23 +369,26 @@ class PanelList(Gtk.Box):
             "on": _("Takes up the height that the other panels do not"),
             "idle": _(
                 "Set to take up the spare height, but it cannot now: it has "
-                "nothing to stretch (for example, a collapsed queue)"
-            ),
-            "fallback": _(
-                "Not set to take up the spare height, but it does because "
-                "the panel that is set to cannot"
+                "no available height"
             ),
             "off": _("Keeps the height it was given"),
         }
-        for entry, stretch, handler, handles in self._rows:
+        for entry, visible, stretch, handler, handles in self._rows:
             status = stretch_status(entry)
+            visible.set_active(entry.container.get_visible())
+            visible.set_sensitive(not is_stretch(entry))
+            visible.set_tooltip_text(
+                _("The selected stretch panel must stay visible")
+                if is_stretch(entry)
+                else ""
+            )
             stretch.handler_block(handler)
             stretch.set_active(is_stretch(entry))
             stretch.handler_unblock(handler)
             stretch.set_inconsistent(status == "idle")
             stretch.set_tooltip_text(tips[status])
             text = grip_text(entry)
-            handles.set_text(text + (" *" if status == "fallback" else ""))
+            handles.set_text(text)
             handles.set_tooltip_text(
                 _("Edge of the panel with a resize handle: ▲ top, ▼ bottom")
                 if text != "–"
@@ -446,6 +447,7 @@ class PanelList(Gtk.Box):
             title.set_text(entry.title)
 
             visible = Gtk.CheckButton(active=entry.container.get_visible())
+            visible.set_sensitive(not is_stretch(entry))
             visible.connect("toggled", self._on_visible_toggled, entry)
             grid.attach(visible, 2, row, 1, 1)
 
@@ -464,7 +466,7 @@ class PanelList(Gtk.Box):
 
             handles = Gtk.Label(xalign=0.5)
             grid.attach(handles, 6, row, 1, 1)
-            self._rows.append((entry, stretch, handler, handles))
+            self._rows.append((entry, visible, stretch, handler, handles))
 
         return grid
 
@@ -494,7 +496,8 @@ class PanelList(Gtk.Box):
         self.refresh()
 
     def _on_visible_toggled(self, button, entry):
-        set_shown(entry, button.get_active())
+        if not set_shown(entry, button.get_active()):
+            button.set_active(True)
 
     def _on_stretch_toggled(self, button, entry):
         if button.get_active():

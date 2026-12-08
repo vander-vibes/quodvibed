@@ -12,6 +12,7 @@ from gi.repository import Gtk
 from quodlibet import app, config, player
 from quodlibet.library import SongFileLibrary, SongLibrarian
 from quodlibet.qltk.notif import TaskController
+from quodlibet.qltk.panels.status import QueueButton
 from quodlibet.qltk.quodlibetwindow import QuodLibetWindow
 from tests import destroy_fake_app, init_fake_app, run_gtk_loop
 from tests.plugin import PluginTestCase
@@ -153,6 +154,7 @@ class TPanelDebugger(PluginTestCase):
 
     def test_hide_browser_panel(self):
         browser = self._entry("BrowserPanel")
+        self.mod.set_stretch(self._entry("PlaybackPanel"))
         self.mod.set_shown(browser, False)
         assert not browser.container.get_visible()
         self.window.get_child().show_all()
@@ -516,12 +518,15 @@ class TPanelDebugger(PluginTestCase):
         assert self.mod.has_border(top)
         stretch.set_active(True)
         assert self.mod.is_stretch(top)
-        visible.set_active(False)
-        assert not top.container.get_visible()
-        # Only one panel stretches: choosing another takes it from this one.
+        assert not visible.get_sensitive()
+        assert not self.mod.set_shown(top, False)
+        assert top.container.get_visible()
         checks(3)[1].set_active(True)
         assert not self.mod.is_stretch(top)
         assert self.mod.is_stretch(self._entry("BrowserPanel"))
+        assert visible.get_sensitive()
+        visible.set_active(False)
+        assert not top.container.get_visible()
 
         # The sidebar and queue are hidden to begin with; the browser is not.
         for row, panel in [
@@ -625,7 +630,7 @@ class TPanelDebugger(PluginTestCase):
         stack.set_stretch(self.window.browser_slot)
         assert stack.grip_edges(sidebar_slot) == (bottom,)
 
-    def test_a_choice_that_is_not_in_effect_is_shown_as_such(self):
+    def test_selected_stretch_cannot_be_hidden_or_collapsed(self):
         self._show_panels()
         stack = self.window.get_child()
         self.window.queue_panel.set_expanded(False)
@@ -634,27 +639,53 @@ class TPanelDebugger(PluginTestCase):
         grid = prefs._table
         row = self._row_of("QueuePanel")
         radio = self._cell(grid, row, 3)
-        assert not radio.get_inconsistent()
-
-        # Set to stretch, but a collapsed queue has nothing to stretch.
+        visible = self._cell(grid, row, 2)
+        assert visible.get_sensitive()
         radio.set_active(True)
         assert stack.is_stretch(self.window.queue_slot)
-        assert not stack.is_stretch_active(self.window.queue_slot)
-        assert radio.get_active()
-        assert radio.get_inconsistent()
-        assert "cannot now" in radio.get_tooltip_text()
-        # The browser does it meanwhile, and says so.
-        browser_row = self._row_of("BrowserPanel")
-        assert self._cell(grid, browser_row, 6).get_text().endswith("*")
-        assert "does because" in self._cell(grid, browser_row, 3).get_tooltip_text()
-
-        # No rebuild is needed to follow it.
-        self.window.queue_panel.set_expanded(True)
-        run_gtk_loop()
-        assert prefs._table is grid
+        assert self.window.queue_panel.get_expanded()
+        assert stack.is_stretch_active(self.window.queue_slot)
         assert radio.get_active()
         assert not radio.get_inconsistent()
-        assert not self._cell(grid, browser_row, 6).get_text().endswith("*")
+        assert not visible.get_sensitive()
+        assert not self.mod.set_shown(self._entry("QueuePanel"), False)
+        self.window.queue_slot.set_visible(False)
+        self.window.queue_panel.set_visible(False)
+        self.window.queue_panel.set_expanded(False)
+        run_gtk_loop()
+        assert self.window.queue_slot.get_visible()
+        assert self.window.queue_panel.get_visible()
+        assert self.window.queue_panel.get_expanded()
+        assert stack.is_stretch_active(self.window.queue_slot)
+
+        # Other panels have the handle facing the selected queue.
+        browser_row = self._row_of("BrowserPanel")
+        assert self._cell(grid, browser_row, 6).get_text() == "▼"
+        prefs.destroy()
+
+    def test_queue_button_and_visibility_checkbox_share_state(self):
+        self._show_queue()
+        prefs = self.plugin.PluginPreferences(None)
+        grid = prefs._table
+        visible = self._cell(grid, self._row_of("QueuePanel"), 2)
+        button = next(
+            child
+            for child in self.window.utility_panel.get_children()[0].get_children()
+            if isinstance(child, QueueButton)
+        )
+
+        button.set_active(False)
+        assert not self.window.queue_panel.get_visible()
+        assert not visible.get_active()
+
+        visible.set_active(True)
+        assert self.window.queue_panel.get_visible()
+        assert button.get_active()
+
+        self.window.get_child().set_stretch(self.window.queue_slot)
+        assert not button.get_sensitive()
+        assert not visible.get_sensitive()
+        assert "stretch" in button.get_tooltip_text().lower()
         prefs.destroy()
 
     def test_handles_column_follows_the_layout(self):

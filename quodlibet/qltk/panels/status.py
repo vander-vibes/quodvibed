@@ -12,11 +12,13 @@ from gi.repository import Gio, Gtk, GObject
 
 from quodlibet import _, qltk
 from quodlibet.qltk.notif import StatusBar, TaskController
+from quodlibet.qltk.panelslot import PanelStack
 from quodlibet.qltk.x import HighlightToggleButton
+from quodlibet.util import connect_destroy
 
 
 class QueueButton(HighlightToggleButton):
-    def __init__(self):
+    def __init__(self, queue, queue_slot=None):
         # XXX: view-list isn't part of the fdo spec, so fall back t justify..
         gicon = Gio.ThemedIcon.new_from_names(
             [
@@ -41,7 +43,46 @@ class QueueButton(HighlightToggleButton):
         )
         self.set_size_request(26, 26)
 
-        self.set_tooltip_text(_("Toggle queue visibility"))
+        self._queue = queue
+        self._queue_slot = queue_slot
+        self._queue_binding = queue.bind_property(
+            "visible", self, "active", GObject.BindingFlags.SYNC_CREATE
+        )
+        self.connect("toggled", self._on_toggled)
+
+        self._stack = (
+            queue_slot.get_parent()
+            if queue_slot is not None
+            and isinstance(queue_slot.get_parent(), PanelStack)
+            else None
+        )
+        if self._stack is not None:
+            connect_destroy(
+                self._stack, "layout-changed", self._on_layout_changed
+            )
+        self._update_interaction()
+
+    def _on_toggled(self, button):
+        visible = button.get_active()
+        if self._queue_slot is None:
+            self._queue.set_visible(visible)
+        elif not self._queue_slot.set_panel_visible(visible):
+            button.set_active(self._queue.get_visible())
+
+    def _on_layout_changed(self, _stack):
+        self._update_interaction()
+
+    def _update_interaction(self):
+        stretch = (
+            self._stack is not None
+            and self._stack.is_stretch(self._queue_slot)
+        )
+        self.set_sensitive(not stretch)
+        self.set_tooltip_text(
+            _("The queue cannot be hidden while it is the stretch panel")
+            if stretch
+            else _("Toggle queue visibility")
+        )
 
 
 class UtilityPanel(Gtk.HBox):
@@ -56,8 +97,14 @@ class UtilityPanel(Gtk.HBox):
     panel instead of around an inset child.
     """
 
-    def __init__(self, play_order, queue):
+    def __init__(self, play_order, queue, queue_slot=None):
         super().__init__()
+        self.set_name("ql-utility-panel")
+        self.get_style_context().add_class("primary-toolbar")
+        qltk.add_css(
+            self,
+            "#ql-utility-panel { background-color: @theme_bg_color; }",
+        )
         row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         row.set_margin_top(1)
         row.set_margin_bottom(4)
@@ -68,11 +115,7 @@ class UtilityPanel(Gtk.HBox):
         row.pack_start(play_order, False, True, 0)
         self.status_bar = StatusBar(TaskController.default_instance)
         row.pack_start(self.status_bar, True, True, 0)
-        queue_button = QueueButton()
-        queue_button.bind_property(
-            "active", queue, "visible", GObject.BindingFlags.BIDIRECTIONAL
-        )
-        queue_button.props.active = queue.props.visible
+        queue_button = QueueButton(queue, queue_slot)
 
         row.pack_start(queue_button, False, True, 0)
 

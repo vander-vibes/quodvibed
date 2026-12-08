@@ -15,6 +15,7 @@ from senf import fsnative
 
 from quodlibet import app, browsers, config, qltk
 from quodlibet.commands import registry
+from quodlibet.ext.events.themeswitcher import ThemeSwitcher
 from quodlibet.formats import AudioFile
 from quodlibet.library import SongLibrary
 from quodlibet.player.nullbe import NullPlayer
@@ -908,6 +909,30 @@ class TQueuePanelInWindow(TestCase):
         app.window.queue_panel.set_visible(False)
         assert not button.get_active()
 
+    def test_queue_button_uses_panel_visibility_and_respects_stretch(self):
+        window = app.window
+        stack = window.get_child()
+        button = find_widget(window, QueueButton)
+        assert button.get_sensitive()
+
+        button.set_active(True)
+        assert window.queue_slot.get_visible()
+        assert window.queue_panel.get_visible()
+
+        stack.set_stretch(window.queue_slot)
+        assert not button.get_sensitive()
+        assert "stretch" in button.get_tooltip_text().lower()
+        button.set_active(False)
+        assert button.get_active()
+        assert window.queue_slot.get_visible()
+        assert window.queue_panel.get_visible()
+
+        stack.set_stretch(window.browser_slot)
+        assert button.get_sensitive()
+        button.set_active(False)
+        assert not window.queue_slot.get_visible()
+        assert not window.queue_panel.get_visible()
+
     def test_refresh(self):
         """Used by the preferences after the time format has changed"""
         app.window.queue_panel.refresh()
@@ -967,7 +992,43 @@ class TPanelStackResizing(TestCase):
     def test_the_browser_stretches_by_default(self):
         assert self.stack.is_stretch(self.window.browser_slot)
         assert self.stack.is_stretch_active(self.window.browser_slot)
-        assert not self.stack.is_fallback_stretch(self.window.browser_slot)
+
+    def test_utility_panel_background_tracks_theme_switcher(self):
+        switcher = ThemeSwitcher()
+        preferences = None
+        switcher.enabled()
+        try:
+            preferences = switcher.PluginPreferences()
+
+            def find_combo(widget):
+                if isinstance(widget, Gtk.ComboBoxText):
+                    return widget
+                if isinstance(widget, Gtk.Container):
+                    for child in widget.get_children():
+                        combo = find_combo(child)
+                        if combo is not None:
+                            return combo
+                return None
+
+            combo = find_combo(preferences)
+            assert combo is not None
+            for index in range(combo.get_model().iter_n_children(None)):
+                combo.set_active(index)
+                pump()
+                context = self.window.utility_panel.get_style_context()
+                found, expected = context.lookup_color("theme_bg_color")
+                assert found
+                actual = context.get_background_color(Gtk.StateFlags.NORMAL)
+                assert (actual.red, actual.green, actual.blue, actual.alpha) == (
+                    expected.red,
+                    expected.green,
+                    expected.blue,
+                    expected.alpha,
+                )
+        finally:
+            if preferences is not None:
+                preferences.destroy()
+            switcher.disabled()
 
     def test_every_panel_but_the_stretch_one_has_the_handle_that_faces_it(self):
         for expanded in (False, True):
@@ -1063,30 +1124,25 @@ class TPanelStackResizing(TestCase):
         )
         assert self._filled()
 
-    def test_the_window_is_filled_when_the_stretch_panel_is_hidden(self):
+    def test_the_selected_stretch_panel_cannot_be_hidden(self):
         self.window.browser_slot.set_visible(False)
         pump()
+        assert self.window.browser_slot.get_visible()
+        assert self.window.browser_panel.get_visible()
+        assert self.stack.is_stretch_active(self.window.browser_slot)
         assert self._filled()
-        fallback = max(
-            (s for s in self._slots() if s.get_visible()), key=lambda s: s._fraction
-        )
-        assert self.stack.is_fallback_stretch(fallback)
-        assert self.stack.is_stretch(self.window.browser_slot)
 
-    def test_a_collapsed_queue_that_is_set_to_stretch_leaves_it_to_another(self):
+    def test_a_selected_queue_stretch_cannot_be_collapsed(self):
         self.stack.set_stretch(self.window.queue_slot)
+        assert self.window.queue_panel.get_expanded()
         self.window.queue_panel.set_expanded(False)
         pump()
         queue = self.window.queue_slot
         assert self.stack.is_stretch(queue)
-        assert not self.stack.is_stretch_active(queue)
-        assert self.stack.is_fallback_stretch(self.window.browser_slot)
-        assert self._filled()
-        self.window.queue_panel.set_expanded(True)
-        pump()
+        assert self.window.queue_panel.get_expanded()
         assert self.stack.is_stretch_active(queue)
-        assert self.stack.grip_edges(queue) == ()
         assert self._filled()
+        assert self.stack.grip_edges(queue) == ()
 
     def test_layout_changed_is_emitted_when_what_is_in_effect_changes(self):
         seen = []
@@ -1153,17 +1209,17 @@ class TPanelStackResizing(TestCase):
         context = (step, action)
         visible = [c for c in self.stack.get_children() if c.get_visible()]
         slots = [c for c in visible if isinstance(c, PanelSlot)]
-        # Nothing is smaller than it can be, and unless every panel left is a
-        # collapsed one, which has nothing to stretch, the stack is filled.
-        can_stretch = [s for s in slots if s._can_stretch()]
-        if can_stretch:
-            assert self._filled(), context
+        # The selected panel stays visible and expanded if it can collapse.
+        selected = self.stack.get_stretch()
+        assert selected.get_visible(), context
+        assert selected._can_stretch(), context
+        assert self._filled(), context
         for slot in slots:
             assert slot.get_allocated_height() >= slot._minimum_height() - 1, context
-        # Exactly one panel stretches; it has no handle, and everything else has
-        # one handle, on the edge that faces it.
+        # The selected panel alone stretches; all other visible panels have one
+        # handle on the edge that faces it.
         stretch = [s for s in slots if self.stack.is_stretch_active(s)]
-        assert len(stretch) == (1 if can_stretch else 0), context
+        assert stretch == [selected], context
         if not stretch:
             return
         for slot in slots:
