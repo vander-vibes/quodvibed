@@ -6,8 +6,9 @@
 # (at your option) any later version.
 
 import time
+from types import SimpleNamespace
 
-from gi.repository import Gtk
+from gi.repository import Gdk, Gtk
 
 from quodlibet import app, config, player
 from quodlibet.library import SongFileLibrary, SongLibrarian
@@ -464,7 +465,7 @@ class TPanelDebugger(PluginTestCase):
 
     def _move_buttons(self, grid, row):
         for cell in self._cells(grid, row):
-            if grid.child_get_property(cell, "left-attach") == 5:
+            if grid.child_get_property(cell, "left-attach") == 0:
                 return cell.get_children()
         return []
 
@@ -473,9 +474,26 @@ class TPanelDebugger(PluginTestCase):
             grid.child_get_property(c, "top-attach"): c.get_text()
             for c in grid.get_children()
             if isinstance(c, Gtk.Label)
-            and grid.child_get_property(c, "left-attach") == 1
+            and grid.child_get_property(c, "left-attach") == 2
             and grid.child_get_property(c, "top-attach") > 0
         }
+
+    def _headers(self, grid):
+        return {
+            grid.child_get_property(c, "left-attach"): c.get_text()
+            for c in grid.get_children()
+            if isinstance(c, Gtk.Label)
+            and grid.child_get_property(c, "top-attach") == 0
+        }
+
+    def _sizing_controls(self, grid, row):
+        sizing = self._cell(grid, row, 4)
+        children = sizing.get_children()
+        return (
+            next(c for c in children if isinstance(c, Gtk.ComboBoxText)),
+            next(c for c in children if isinstance(c, Gtk.Entry)),
+            next(c for c in children if isinstance(c, Gtk.Box)).get_children(),
+        )
 
     def test_preferences(self):
         prefs = self.plugin.PluginPreferences(None)
@@ -485,19 +503,28 @@ class TPanelDebugger(PluginTestCase):
         rows = {grid.child_get_property(c, "top-attach") for c in grid.get_children()}
         assert rows == {0, 1, 2, 3, 4, 5}
         titles = self._row_titles(grid)
-        assert titles[1] == "PlaybackPanel"
-        assert titles[2] == "SidebarPanel"
-        assert titles[3] == "BrowserPanel"
-        assert [titles[4], titles[5]] == ["QueuePanel", "UtilityPanel"]
-        # Every panel has visibility, stretch and border controls.
+        assert self._headers(grid) == {
+            0: "Move",
+            1: "#",
+            2: "Panel",
+            3: "Visible",
+            4: "Sizing",
+            5: "Border",
+        }
+        assert titles[1] == "Playback"
+        assert titles[2] == "Sidebar"
+        assert titles[3] == "Browser"
+        assert [titles[4], titles[5]] == ["Queue", "Utility"]
+        assert all(not title.endswith("Panel") for title in titles.values())
+        # Every panel has visibility, sizing-mode and border controls.
         for row in range(1, 6):
             checks = [
                 c for c in self._cells(grid, row) if isinstance(c, Gtk.CheckButton)
             ]
-            assert len(checks) == 3
+            assert len(checks) == 2
         prefs.destroy()
 
-    def test_preferences_toggles_work(self):
+    def test_preferences_sizing_controls_work(self):
         prefs = self.plugin.PluginPreferences(None)
         grid = prefs._table
         top = self._entries()[0]
@@ -510,21 +537,30 @@ class TPanelDebugger(PluginTestCase):
                 cells, key=lambda c: grid.child_get_property(c, "left-attach")
             )
 
-        visible, stretch, border = checks(1)
+        visible, border = checks(1)
         assert visible.get_active()
-        assert not stretch.get_active()
         assert not border.get_active()
         border.set_active(True)
         assert self.mod.has_border(top)
-        stretch.set_active(True)
-        assert self.mod.is_stretch(top)
-        assert not visible.get_sensitive()
-        assert not self.mod.set_shown(top, False)
-        assert top.container.get_visible()
-        checks(3)[1].set_active(True)
-        assert not self.mod.is_stretch(top)
-        assert self.mod.is_stretch(self._entry("BrowserPanel"))
-        assert visible.get_sensitive()
+
+        sizing = self._cell(grid, 1, 4)
+        mode = next(c for c in sizing.get_children() if isinstance(c, Gtk.ComboBoxText))
+        value = next(c for c in sizing.get_children() if isinstance(c, Gtk.Entry))
+        assert mode.get_active_id() == "fixed"
+        assert "%" not in value.get_text()
+        mode.set_active_id("locked")
+        assert top.slot.get_mode() == "locked"
+        value.set_text("145px")
+        value.emit("activate")
+        assert top.slot.get_size_spec() == "145px"
+
+        browser_mode, browser_value, _buttons = self._sizing_controls(grid, 3)
+        browser_mode.set_active_id("proportional")
+        browser_value.set_text("35%")
+        browser_value.emit("activate")
+        assert self.window.browser_slot.get_mode() == "proportional"
+        assert self.window.browser_slot.get_weight() == 35
+
         visible.set_active(False)
         assert not top.container.get_visible()
 
@@ -534,7 +570,7 @@ class TPanelDebugger(PluginTestCase):
             (3, self.window.browser_panel),
             (4, self.window.queue_panel),
         ]:
-            panel_visible, _panel_stretch, panel_border = checks(row)
+            panel_visible, panel_border = checks(row)
             assert panel_visible.get_active() == (row == 3)
             panel_visible.set_active(True)
             assert panel.get_visible()
@@ -556,81 +592,142 @@ class TPanelDebugger(PluginTestCase):
             if entry.title == title
         )
 
-    def test_stretch_choices_are_bound_to_their_panel_rows(self):
+    def test_sizing_modes_are_bound_to_their_panel_rows(self):
         self._show_panels()
         self.window.queue_panel.set_expanded(True)
         run_gtk_loop()
         prefs = self.plugin.PluginPreferences(None)
         grid = prefs._table
-        stack = self.window.get_child()
         entries = self._entries()
-        radios = {e.title: self._cell(grid, self._row_of(e.title), 3) for e in entries}
-        assert all(isinstance(r, Gtk.RadioButton) for r in radios.values())
-        assert [t for t, r in radios.items() if r.get_active()] == ["BrowserPanel"]
-
+        modes = ("locked", "fixed", "proportional")
         for entry in entries:
-            radios[entry.title].set_active(True)
-            assert [e.title for e in entries if stack.is_stretch(e.slot)] == [
-                entry.title
-            ]
-            assert config.get("memory", stack.STRETCH_OPTION) == (
-                type(entry.slot.panel).__name__.lower()
+            sizing = self._cell(grid, self._row_of(entry.title), 4)
+            mode = next(
+                c for c in sizing.get_children() if isinstance(c, Gtk.ComboBoxText)
             )
-            assert [t for t, r in radios.items() if r.get_active()] == [entry.title]
+            current = entry.slot.get_mode()
+            selected = next(
+                mode for mode in modes if mode != current
+            )
+            mode.set_active_id(selected)
+            assert entry.slot.get_mode() == selected
+            option = f"{entry.title.removesuffix('Panel').lower()}_panel_mode"
+            assert config.get("memory", option) == selected
         prefs.destroy()
 
-    def test_changing_what_stretches_does_not_change_other_panels_height(self):
+    def test_sizing_control_visibility_tracks_mode(self):
         self._show_panels()
         prefs = self.plugin.PluginPreferences(None)
         grid = prefs._table
-        stack = self.window.get_child()
-        self._ys()
+        sizing = self._cell(grid, self._row_of("SidebarPanel"), 4)
+        mode = next(c for c in sizing.get_children() if isinstance(c, Gtk.ComboBoxText))
+        value = next(c for c in sizing.get_children() if isinstance(c, Gtk.Entry))
 
-        sidebar_height = self.window.sidebar_panel.get_allocated_height()
-        self._cell(grid, self._row_of("UtilityPanel"), 3).set_active(True)
-        self._ys()
-
-        assert self.window.sidebar_panel.get_allocated_height() == sidebar_height
-        assert stack.is_stretch(self.window.utility_slot)
+        assert mode.get_active_id() == "fixed"
+        assert "%" not in value.get_text()
+        mode.set_active_id("proportional")
+        assert value.get_text().endswith("%")
+        mode.set_active_id("locked")
+        assert "%" not in value.get_text()
         prefs.destroy()
 
-    def test_every_panel_but_the_one_that_stretches_has_a_handle(self):
+    def test_invalid_size_input_is_reported_without_replacing_the_setting(self):
+        prefs = self.plugin.PluginPreferences(None)
+        grid = prefs._table
+        _mode, value, _buttons = self._sizing_controls(
+            grid, self._row_of("SidebarPanel")
+        )
+
+        value.set_text("12vw")
+        value.emit("activate")
+        assert self.window.sidebar_slot.get_size_spec() is None
+        assert self.mod._has_class(value, "error")
+        assert "unit" in value.get_tooltip_text().lower()
+
+        value.set_text("12pt")
+        value.emit("activate")
+        assert self.window.sidebar_slot.get_size_spec() == "12pt"
+        assert not self.mod._has_class(value, "error")
+        prefs.destroy()
+
+    def test_size_steppers_preserve_units_and_shift_changes_step(self):
+        prefs = self.plugin.PluginPreferences(None)
+        grid = prefs._table
+        _mode, value, buttons = self._sizing_controls(
+            grid, self._row_of("SidebarPanel")
+        )
+        assert [button.get_label() for button in buttons] == ["−", "+"]
+        assert value.get_width_chars() >= len(value.get_text())
+        value.set_text("12.5pt")
+        value.emit("activate")
+        decrease, increase = buttons
+        increase.clicked()
+        assert value.get_text() == "13.5pt"
+        prefs._on_step_button_press(
+            increase, SimpleNamespace(state=Gdk.ModifierType.SHIFT_MASK)
+        )
+        increase.clicked()
+        assert value.get_text() == "23.5pt"
+        value.set_text("123456789px")
+        assert value.get_width_chars() >= len(value.get_text())
+
+        value.set_text("0px")
+        value.emit("activate")
+        decrease.clicked()
+        assert value.get_text() == "0px"
+        prefs.destroy()
+
+    def test_proportional_steppers_show_percent_and_clamp_weights(self):
+        prefs = self.plugin.PluginPreferences(None)
+        grid = prefs._table
+        mode, value, buttons = self._sizing_controls(
+            grid, self._row_of("BrowserPanel")
+        )
+        assert mode.get_active_id() == "proportional"
+        assert value.get_text() == "100%"
+        assert [button.get_label() for button in buttons] == ["−", "+"]
+        decrease, increase = buttons
+
+        value.set_text("101%")
+        value.emit("activate")
+        assert self.window.browser_slot.get_weight() == 100
+        assert self.mod._has_class(value, "error")
+        value.set_text("100%")
+        value.emit("activate")
+        increase.clicked()
+        assert value.get_text() == "100%"
+
+        prefs._on_step_button_press(
+            decrease, SimpleNamespace(state=Gdk.ModifierType.SHIFT_MASK)
+        )
+        decrease.clicked()
+        assert value.get_text() == "90%"
+        value.set_text("0%")
+        value.emit("activate")
+        prefs._on_step_button_press(
+            decrease, SimpleNamespace(state=Gdk.ModifierType.SHIFT_MASK)
+        )
+        decrease.clicked()
+        assert value.get_text() == "0%"
+        mode.set_active_id("fixed")
+        assert "%" not in value.get_text()
+        prefs.destroy()
+
+    def test_resize_handles_follow_sizing_modes(self):
         self._show_panels()
         self.window.queue_panel.set_expanded(True)
         run_gtk_loop()
         stack = self.window.get_child()
-        top, bottom = Gtk.PositionType.TOP, Gtk.PositionType.BOTTOM
+        bottom = Gtk.PositionType.BOTTOM
         assert stack.grip_edges(self.window.browser_slot) == ()
         assert stack.grip_edges(self._sidebar_slot()) == (bottom,)
-        assert stack.grip_edges(self._queue_slot()) == (top,)
+        assert stack.grip_edges(self._queue_slot()) == (Gtk.PositionType.TOP,)
+        self.window.sidebar_slot.set_mode("locked")
+        assert stack.grip_edges(self._sidebar_slot()) == ()
+        self.window.sidebar_slot.set_mode("fixed")
+        assert stack.grip_edges(self._sidebar_slot()) == (bottom,)
 
-        # The handle is on the edge that faces what stretches, wherever that is.
-        browser = self._entry("BrowserPanel")
-        self.mod.move(self.window, browser, -1)
-        assert stack.grip_edges(self.window.browser_slot) == ()
-        assert stack.grip_edges(self._sidebar_slot()) == (top,)
-        assert stack.grip_edges(self._queue_slot()) == (top,)
-        assert stack.grip_edges(self.window.playback_slot) == (bottom,)
-
-    def test_stretch_choice_updates_available_resize_edges(self):
-        self._show_panels()
-        self.window.queue_panel.set_expanded(True)
-        run_gtk_loop()
-        stack = self.window.get_child()
-        top, bottom = Gtk.PositionType.TOP, Gtk.PositionType.BOTTOM
-        sidebar_slot = self._sidebar_slot()
-        queue_slot = self._queue_slot()
-        assert stack.grip_edges(sidebar_slot) == (bottom,)
-
-        stack.set_stretch(sidebar_slot)
-        assert stack.grip_edges(sidebar_slot) == ()
-        assert stack.grip_edges(self.window.browser_slot) == (top,)
-        assert stack.grip_edges(queue_slot) == (top,)
-
-        stack.set_stretch(self.window.browser_slot)
-        assert stack.grip_edges(sidebar_slot) == (bottom,)
-
-    def test_selected_stretch_cannot_be_hidden_or_collapsed(self):
+    def test_proportional_queue_can_be_hidden_and_collapsed(self):
         self._show_panels()
         stack = self.window.get_child()
         self.window.queue_panel.set_expanded(False)
@@ -638,36 +735,29 @@ class TPanelDebugger(PluginTestCase):
         prefs = self.plugin.PluginPreferences(None)
         grid = prefs._table
         row = self._row_of("QueuePanel")
-        radio = self._cell(grid, row, 3)
-        visible = self._cell(grid, row, 2)
+        sizing = self._cell(grid, row, 4)
+        mode = next(c for c in sizing.get_children() if isinstance(c, Gtk.ComboBoxText))
+        visible = self._cell(grid, row, 3)
         assert visible.get_sensitive()
-        radio.set_active(True)
+        mode.set_active_id("proportional")
         assert stack.is_stretch(self.window.queue_slot)
-        assert self.window.queue_panel.get_expanded()
+        assert not stack.is_stretch_active(self.window.queue_slot)
+        self.window.queue_panel.set_expanded(True)
+        run_gtk_loop()
         assert stack.is_stretch_active(self.window.queue_slot)
-        assert radio.get_active()
-        assert not radio.get_inconsistent()
-        assert not visible.get_sensitive()
-        assert not self.mod.set_shown(self._entry("QueuePanel"), False)
-        self.window.queue_slot.set_visible(False)
-        self.window.queue_panel.set_visible(False)
         self.window.queue_panel.set_expanded(False)
         run_gtk_loop()
-        assert self.window.queue_slot.get_visible()
-        assert self.window.queue_panel.get_visible()
-        assert self.window.queue_panel.get_expanded()
-        assert stack.is_stretch_active(self.window.queue_slot)
-
-        # Other panels have the handle facing the selected queue.
-        browser_row = self._row_of("BrowserPanel")
-        assert self._cell(grid, browser_row, 6).get_text() == "▼"
+        assert not self.window.queue_panel.get_expanded()
+        assert not stack.is_stretch_active(self.window.queue_slot)
+        visible.set_active(False)
+        assert not self.window.queue_slot.get_visible()
         prefs.destroy()
 
     def test_queue_button_and_visibility_checkbox_share_state(self):
         self._show_queue()
         prefs = self.plugin.PluginPreferences(None)
         grid = prefs._table
-        visible = self._cell(grid, self._row_of("QueuePanel"), 2)
+        visible = self._cell(grid, self._row_of("QueuePanel"), 3)
         button = next(
             child
             for child in self.window.utility_panel.get_children()[0].get_children()
@@ -683,30 +773,30 @@ class TPanelDebugger(PluginTestCase):
         assert button.get_active()
 
         self.window.get_child().set_stretch(self.window.queue_slot)
-        assert not button.get_sensitive()
-        assert not visible.get_sensitive()
-        assert "stretch" in button.get_tooltip_text().lower()
+        assert button.get_sensitive()
+        assert visible.get_sensitive()
         prefs.destroy()
 
-    def test_handles_column_follows_the_layout(self):
-        self._show_panels()
-        self.window.queue_panel.set_expanded(True)
-        run_gtk_loop()
-        stack = self.window.get_child()
+    def test_handles_column_is_removed_and_move_column_is_first(self):
         prefs = self.plugin.PluginPreferences(None)
         grid = prefs._table
 
-        def shown(title):
-            return self._cell(grid, self._row_of(title), 6).get_text()
-
-        assert shown("BrowserPanel") == "–"
-        assert shown("SidebarPanel") == "▼"
-        assert shown("QueuePanel") == "▲"
-
-        stack.set_stretch(self._sidebar_slot())
-        run_gtk_loop()
-        assert shown("SidebarPanel") == "–"
-        assert shown("BrowserPanel") == "▲"
+        assert self._headers(grid) == {
+            0: "Move",
+            1: "#",
+            2: "Panel",
+            3: "Visible",
+            4: "Sizing",
+            5: "Border",
+        }
+        assert not any(
+            isinstance(child, Gtk.Label) and child.get_text() == "Handles"
+            for child in grid.get_children()
+        )
+        assert all(
+            grid.child_get_property(child, "left-attach") < 6
+            for child in grid.get_children()
+        )
         prefs.destroy()
 
     def _has_border(self, widget):
@@ -743,10 +833,10 @@ class TPanelDebugger(PluginTestCase):
         ]
         grid = prefs._table  # a new one
         titles = self._row_titles(grid)
-        assert titles[1] == "SidebarPanel"
-        assert titles[2] == "PlaybackPanel"
-        assert titles[3] == "BrowserPanel"
-        assert [titles[4], titles[5]] == ["QueuePanel", "UtilityPanel"]
+        assert titles[1] == "Sidebar"
+        assert titles[2] == "Playback"
+        assert titles[3] == "Browser"
+        assert [titles[4], titles[5]] == ["Queue", "Utility"]
         # PlaybackPanel is in the middle of the places now: it can go both ways
         up, down = self._move_buttons(grid, 2)
         assert up.get_sensitive()

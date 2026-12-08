@@ -65,7 +65,13 @@ from quodlibet.qltk.panels import (
     SidebarPanel,
     UtilityPanel,
 )
-from quodlibet.qltk.panelslot import PanelSlot, PanelStack
+from quodlibet.qltk.panelslot import (
+    FIXED,
+    LOCKED,
+    PROPORTIONAL,
+    PanelSlot,
+    PanelStack,
+)
 
 # DEPRECATED (backwards compatibility with main): these classes used to be
 # defined in this module. Keep the old import paths working.
@@ -466,6 +472,10 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
             "playback_panel_share",
             0.15,
             takes_share=False,
+            mode_option="playback_panel_mode",
+            default_mode=FIXED,
+            size_option="playback_panel_size",
+            weight_option="playback_panel_weight",
         )
         main_box.pack_start(self.playback_slot, False, True, 0)
         main_box.register_panel(self.playback_slot)
@@ -484,21 +494,28 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
             legacy_option="sidebar_panel_pos",
             grip_edge=Gtk.PositionType.BOTTOM,
             both_grips=True,
+            mode_option="sidebar_panel_mode",
+            default_mode=FIXED,
+            size_option="sidebar_panel_size",
+            weight_option="sidebar_panel_weight",
         )
         main_box.pack_start(self.sidebar_slot, False, True, 0)
         main_box.register_panel(self.sidebar_slot)
 
-        # One panel takes up the height that the others do not; by default it
-        # is the browser, wherever it has been moved to (see the Panel Debugger).
+        # By default, the browser absorbs the space left by the fixed-size
+        # panels. Other panels can also be made Proportional in the debugger.
         self.browser_slot = PanelSlot(
             self.browser_panel,
             "memory",
             "browser_panel_share",
             0.5,
             takes_share=False,
+            mode_option="browser_panel_mode",
+            default_mode=PROPORTIONAL,
+            weight_option="browser_panel_weight",
         )
         main_box.pack_start(self.browser_slot, False, True, 0)
-        main_box.register_panel(self.browser_slot, stretch=True)
+        main_box.register_panel(self.browser_slot)
 
         self.queue_slot = PanelSlot(
             self.queue_panel,
@@ -511,6 +528,10 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
             both_grips=True,
             takes_share=self.queue_panel.get_expanded,
             on_expand=lambda: self.queue_panel.set_expanded(True),
+            mode_option="queue_panel_mode",
+            default_mode=FIXED,
+            size_option="queue_panel_size",
+            weight_option="queue_panel_weight",
         )
         main_box.pack_start(self.queue_slot, False, True, 0)
         main_box.register_panel(self.queue_slot)
@@ -529,6 +550,10 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
             "utility_panel_share",
             0.1,
             takes_share=False,
+            mode_option="utility_panel_mode",
+            default_mode=LOCKED,
+            size_option="utility_panel_size",
+            weight_option="utility_panel_weight",
         )
         main_box.pack_start(self.utility_slot, False, True, 0)
         main_box.register_panel(self.utility_slot)

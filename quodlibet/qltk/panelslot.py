@@ -8,27 +8,76 @@
 """A resizable slot for one panel in the main window.
 
 Panels are packed directly into the main window's box, so that each one can be
-moved on its own (see the Panel Debugger plugin). A panel that gets a share of
-the window height is wrapped in a `PanelSlot`. The slot provides the handle to
-change that share, and remembers its size. A `PanelStack` allocates the
-children: one of them takes up the height that the others do not, and every
-other slot has a handle that resizes it against that one, without relying on a
-particular panel type.
+moved on its own (see the Panel Debugger plugin). Each panel is wrapped in a
+`PanelSlot`, which remembers its sizing mode and optionally provides a grip.
+A `PanelStack` allocates the children: Locked and Fixed panels retain their
+size, while Proportional panels share the remaining space.
 
 The slot is deliberately a plain container and not in
 `quodlibet.qltk.panels`: the debugger treats every class in that package as a
 panel, so it looks for the panel inside the slot instead.
 """
 
-from gi.repository import Gdk, GLib, GObject, Gtk
+import math
+import re
+
+from gi.repository import Gdk, GLib, GObject, Gtk, Pango
 
 from quodlibet import config
+
+LOCKED = "locked"
+FIXED = "fixed"
+PROPORTIONAL = "proportional"
+SIZING_MODES = (LOCKED, FIXED, PROPORTIONAL)
+
+_SIZE_RE = re.compile(
+    r"^\s*(?P<value>(?:\d+(?:\.\d*)?|\.\d+))\s*(?P<unit>[a-zA-Z]*)\s*$"
+)
 
 
 def _preferred_share_height(parent_height, fraction, minimum):
     """Keep a panel's requested share, no smaller than its minimum."""
 
     return max(minimum, int(parent_height * fraction))
+
+
+def parse_size_spec(value, widget=None):
+    """Convert a panel size to logical pixels; bare numbers mean pixels."""
+    match = _SIZE_RE.fullmatch(str(value))
+    if match is None:
+        raise ValueError("Enter a non-negative size such as 180, 12pt, or 10em")
+
+    amount = float(match.group("value"))
+    if not math.isfinite(amount):
+        raise ValueError("Panel size must be a finite number")
+    unit = match.group("unit").lower() or "px"
+    factors = {
+        "px": 1.0,
+        "pt": 96.0 / 72.0,
+        "pc": 16.0,
+        "in": 96.0,
+        "cm": 96.0 / 2.54,
+        "mm": 96.0 / 25.4,
+    }
+    if unit in factors:
+        pixels = amount * factors[unit]
+    elif unit in {"em", "rem", "ex", "ch"}:
+        font = (
+            widget.get_style_context().get_font(Gtk.StateFlags.NORMAL)
+            if widget is not None
+            else Pango.FontDescription()
+        )
+        font_size = font.get_size() / Pango.SCALE or 12
+        if not font.get_size_is_absolute():
+            font_size *= 96.0 / 72.0
+        if unit in {"ex", "ch"}:
+            font_size *= 0.5
+        pixels = amount * font_size
+    else:
+        raise ValueError(f"Unsupported size unit: {unit}")
+    if not math.isfinite(pixels):
+        raise ValueError("Panel size must be a finite number")
+    return pixels
 
 
 def _panel_layout(parent, parent_height):
@@ -90,15 +139,15 @@ class _Grip(Gtk.EventBox):
 
 
 class PanelSlot(Gtk.Bin):
-    """Gives one panel a share of the height of the main window.
+    """Controls one panel's height and resize grip in the main window.
 
     The panel keeps all of its own behaviour; the slot only adds a grip and
-    translates between the configured share and the panel's allocation. The
-    share is stored in the main window's config section.
+    translates between the configured size and the panel's allocation. Size
+    and mode are stored in the main window's config section.
 
-    `grip_edge` is the fallback side for a standalone slot. `both_grips`
-    provides handles on both sides so a `PanelStack` can select the edge that
-    faces the panel that stretches.
+    `grip_edge` is the preferred side for a slot. `both_grips` provides a
+    handle on the opposite side too; a `PanelStack` shows the preferred handle
+    for Fixed panels.
 
     `takes_share` can be a callable that returns whether the panel currently
     wants its configured share. When it returns `False`, the slot takes only
@@ -106,11 +155,11 @@ class PanelSlot(Gtk.Bin):
     `on_expand` is called when the grip is pressed in that state, so that a
     drag can pull the panel out again.
 
-    `option` always stores the panel's own share. A key from an older release
-    is read only when `option` is missing: pass it as `legacy_option`. Set
-    `legacy_invert` if that old key stored the share of the other side, as
-    `queue_panel_position` did (0.75 meant the content above the queue, not
-    the queue itself). The new key is written when the panel is resized.
+    For standalone slots without `mode_option`, `option` stores the panel's
+    own share. A key from an older release is read only when `option` is
+    missing: pass it as `legacy_option`. Set `legacy_invert` if that old key
+    stored the share of the other side, as `queue_panel_position` did (0.75
+    meant the content above the queue, not the queue itself).
     """
 
     def __init__(
@@ -126,6 +175,11 @@ class PanelSlot(Gtk.Bin):
         both_grips=True,
         takes_share=None,
         on_expand=None,
+        mode_option=None,
+        default_mode=FIXED,
+        size_option=None,
+        weight_option=None,
+        default_weight=100,
     ):
         super().__init__()
         self._panel = panel
@@ -135,11 +189,29 @@ class PanelSlot(Gtk.Bin):
         self._legacy_invert = legacy_invert
         self._share_wanted = takes_share
         self._on_expand = on_expand
+        self._mode_option = mode_option
+        self._size_option = size_option
+        self._weight_option = weight_option
+        self._mode = self._load_mode(default_mode)
+        self._size_spec = (
+            config.get(section, size_option, None) if size_option is not None else None
+        )
+        self._weight = (
+            config.getfloat(section, weight_option, default_weight)
+            if weight_option is not None
+            else default_weight
+        )
+        if not 0 <= self._weight <= 100:
+            raise ValueError(f"Invalid panel weight: {self._weight}")
+        if self._size_spec is not None:
+            parse_size_spec(self._size_spec, panel)
         self._saved_share = config.has_option(section, option)
         self._fraction = self._load_fraction(default)
         self._dragging = False
         self._dragged = False
         self._restore_fraction = None
+        self._restore_size_spec = None
+        self._restore_size_spec_set = False
         self._last_parent_height = -1
         self._resize_source = 0
         self._watched_parent = None
@@ -195,6 +267,73 @@ class PanelSlot(Gtk.Bin):
 
     # --- size
 
+    def _load_mode(self, default):
+        if default not in SIZING_MODES:
+            raise ValueError(f"Invalid default panel sizing mode: {default}")
+        if self._mode_option is None or not config.has_option(
+            self._section, self._mode_option
+        ):
+            return default
+        mode = config.get(self._section, self._mode_option)
+        if mode not in SIZING_MODES:
+            raise ValueError(f"Invalid panel sizing mode: {mode}")
+        return mode
+
+    def get_mode(self):
+        return self._mode
+
+    def set_mode(self, mode):
+        if mode not in SIZING_MODES:
+            raise ValueError(f"Invalid panel sizing mode: {mode}")
+        if mode == self._mode:
+            return
+        self._mode = mode
+        if self._mode_option is not None:
+            config.set(self._section, self._mode_option, mode)
+        self.queue_resize()
+        parent = self.get_parent()
+        if isinstance(parent, PanelStack):
+            parent._on_child_changed(self, None)
+
+    def get_size_spec(self):
+        return self._size_spec
+
+    def get_size_px(self):
+        if self._size_spec is None:
+            return float(self._natural_height())
+        return parse_size_spec(self._size_spec, self.panel)
+
+    def set_size_spec(self, value):
+        spec = str(value).strip()
+        size = parse_size_spec(spec, self.panel)
+        if spec == self._size_spec:
+            return size
+        self._size_spec = spec
+        if self._size_option is not None:
+            config.set(self._section, self._size_option, spec)
+        self.queue_resize()
+        parent = self.get_parent()
+        if isinstance(parent, PanelStack):
+            parent._on_child_changed(self, None)
+        return size
+
+    def get_weight(self):
+        return self._weight
+
+    def set_weight(self, weight):
+        weight = float(weight)
+        if not math.isfinite(weight) or not 0 <= weight <= 100:
+            raise ValueError("Proportional weight must be between 0 and 100")
+        if weight == self._weight:
+            return
+        self._weight = weight
+        if self._weight_option is not None:
+            config.set(self._section, self._weight_option, str(weight))
+        self.queue_resize()
+        parent = self.get_parent()
+        if isinstance(parent, PanelStack):
+            parent._on_child_changed(self, None)
+
     def _load_fraction(self, default):
         if config.has_option(self._section, self._option):
             return self._panel_fraction(config.getfloat(self._section, self._option))
@@ -216,15 +355,8 @@ class PanelSlot(Gtk.Bin):
         return self._fraction
 
     def set_panel_visible(self, visible):
-        """Show or hide the panel, unless it is the selected stretch panel."""
+        """Show or hide the panel and keep the slot in sync."""
         visible = bool(visible)
-        stack = self.get_parent()
-        if (
-            not visible
-            and isinstance(stack, PanelStack)
-            and stack.is_stretch(self)
-        ):
-            return False
         if self.panel.get_visible() == visible and self.get_visible() == visible:
             return True
         if visible:
@@ -339,6 +471,15 @@ class PanelSlot(Gtk.Bin):
         return natural
 
     def _adjust(self, minimum, natural):
+        if isinstance(self.get_parent(), PanelStack) and self._mode_option is not None:
+            if callable(self._share_wanted) and not self._share_wanted():
+                compact = self._compact_height()
+                return minimum, max(minimum, compact or natural)
+            if self._mode == PROPORTIONAL:
+                return minimum, minimum
+            size = math.ceil(max(minimum, self.get_size_px()))
+            return size, size
+
         height = self._desired_height()
         if height is None:
             height = self._compact_height()
@@ -449,14 +590,20 @@ class PanelSlot(Gtk.Bin):
         parent = self.get_parent()
         self._dragged = False
         self._restore_fraction = None
+        self._restore_size_spec = None
         if not self._wants_share() and self._on_expand is not None:
             # Pull the panel out from its natural (for example collapsed)
             # height instead of jumping to the saved share. Remember that
             # share, so a click that doesn't turn into a drag gives it back.
-            self._restore_fraction = self._fraction
-            self._fraction = min(
-                1.0, max(0.0, self.get_allocated_height() / parent_height)
-            )
+            if isinstance(parent, PanelStack) and self._mode_option is not None:
+                self._restore_size_spec = self._size_spec
+                self._restore_size_spec_set = True
+                self._size_spec = f"{self.get_allocated_height()}px"
+            else:
+                self._restore_fraction = self._fraction
+                self._fraction = min(
+                    1.0, max(0.0, self.get_allocated_height() / parent_height)
+                )
             self._on_expand()
             self.queue_resize()
 
@@ -464,6 +611,11 @@ class PanelSlot(Gtk.Bin):
             if self._restore_fraction is not None:
                 self._fraction = self._restore_fraction
                 self._restore_fraction = None
+                self.queue_resize()
+            if self._restore_size_spec_set:
+                self._size_spec = self._restore_size_spec
+                self._restore_size_spec = None
+                self._restore_size_spec_set = False
                 self.queue_resize()
             return False
 
@@ -504,7 +656,13 @@ class PanelSlot(Gtk.Bin):
         if event.button != 1 or not self._dragging:
             return False
         self._dragging = False
-        if self._restore_fraction is not None and not self._dragged:
+        if self._restore_size_spec_set and not self._dragged:
+            self._size_spec = self._restore_size_spec
+            self.queue_resize()
+            parent = self.get_parent()
+            if isinstance(parent, PanelStack):
+                parent.cancel_resize(self)
+        elif self._restore_fraction is not None and not self._dragged:
             # A click, not a drag: the panel goes back to the share it had
             # before it was pulled out, and the setting stays untouched.
             self._fraction = self._restore_fraction
@@ -519,34 +677,29 @@ class PanelSlot(Gtk.Bin):
                     parent.commit_resize(self)
                 else:
                     parent.cancel_resize(self)
-            if self._dragged:
+            elif self._dragged:
                 self._save_fraction()
         self._restore_fraction = None
+        self._restore_size_spec = None
+        self._restore_size_spec_set = False
         return True
 
 
 class PanelStack(Gtk.Box):
-    """Allocates a movable stack of panels, in which any panel can be resized.
+    """Allocates a movable stack with explicit per-panel sizing modes.
 
     Nothing here knows what a panel is or where it is: everything is decided
     from the order of the visible children.
 
-    One panel is the *stretch* panel: it takes up the height that the others do
-    not, so that the stack always fills the window. Every other panel has a
-    handle, on its edge that faces the stretch panel (the bottom edge for a
-    panel above it, the top edge for a panel below it), which resizes that
-    panel, and the stretch panel gives or takes the difference. So there is
-    exactly one handle on each boundary between panels, and a handle always
-    resizes the panel it is on. The stretch panel is resized through the
-    handles of its neighbours.
-
-    Which panel stretches is a preference (see `set_stretch()`). It is kept
-    visible and expanded if it can collapse, so another panel never takes over
-    as the absorber.
+    Locked and Fixed panels keep their configured size. Fixed panels can be
+    resized with their configured grip; Locked panels cannot. Proportional
+    panels divide the space left over after the other panels, by their
+    relative weights. With no visible Proportional panels the leftover space
+    stays blank.
 
     What is not a panel (a menu bar, a header widget) is never resized.
 
-    `layout-changed` is emitted when the stretch panel or the handles change.
+    `layout-changed` is emitted when panel modes, visibility, or handles change.
     """
 
     CONFIG_SECTION = "memory"
@@ -559,14 +712,13 @@ class PanelStack(Gtk.Box):
     def __init__(self):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
         self._panels = []
-        self._default_stretch = None
         self._last_heights = {}
         self._last_bases = {}
+        self._last_available = 0
         self._resize_state = None
         self._applied_state = None
         self._applied_key = None
         self._grip_source = 0
-        self._enforcing_stretch = False
         self.connect("destroy", self._on_destroy)
 
     def _on_destroy(self, _widget):
@@ -580,45 +732,49 @@ class PanelStack(Gtk.Box):
         return type(panel).__name__.lower()
 
     def register_panel(self, widget, stretch=False):
-        """Register a direct child. `stretch` makes it the default stretch panel
-        (the first one that does, if several do)."""
+        """Register a direct child. `stretch` is a deprecated mode alias."""
         if widget not in self._panels:
             self._panels.append(widget)
-        if stretch and self._default_stretch is None:
-            self._default_stretch = widget
+        if stretch and isinstance(widget, PanelSlot):
+            widget.set_mode(PROPORTIONAL)
         widget.connect("notify::visible", self._on_child_changed)
         widget.connect("child-notify::position", self._on_child_changed)
         if isinstance(widget, PanelSlot):
             widget.panel.connect("notify::visible", self._on_panel_changed, widget)
             if widget.panel.find_property("expanded"):
                 widget.panel.connect("notify::expanded", self._on_panel_changed, widget)
-            self._ensure_stretch_available(widget)
         self._update_grips()
         self.queue_resize()
 
-    # --- the stretch panel
+    # --- sizing modes
 
     def get_stretch(self):
-        """The panel that is set to stretch: the preference, not what is in effect."""
-        name = config.get(self.CONFIG_SECTION, self.STRETCH_OPTION, "")
-        for widget in self._panels:
-            if name and self._panel_name(widget) == name:
+        """Deprecated: the first visible Proportional panel."""
+        for widget in self._visible_children():
+            if isinstance(widget, PanelSlot) and widget.get_mode() == PROPORTIONAL:
                 return widget
-        return self._default_stretch
+        return None
 
     def is_stretch(self, widget):
-        """If the panel is set to stretch (whether or not it can right now)."""
-        return widget is not None and widget is self.get_stretch()
+        """Deprecated alias for testing Proportional mode."""
+        return isinstance(widget, PanelSlot) and widget.get_mode() == PROPORTIONAL
 
     def set_stretch(self, widget):
-        """Make the panel the only one that takes up spare height, and save it."""
+        """Deprecated alias for setting Proportional mode."""
         if widget not in self._panels:
             raise ValueError("Widget is not registered in this panel stack")
-        self._resize_state = None
-        config.set(self.CONFIG_SECTION, self.STRETCH_OPTION, self._panel_name(widget))
-        self._ensure_stretch_available(widget)
-        self._update_grips()
-        self.queue_resize()
+        if not isinstance(widget, PanelSlot):
+            raise TypeError("Proportional mode requires a PanelSlot")
+        widget.set_mode(PROPORTIONAL)
+
+    def _proportional_slots(self):
+        return [
+            child
+            for child in self._visible_children()
+            if isinstance(child, PanelSlot)
+            and child.get_mode() == PROPORTIONAL
+            and child._can_stretch()
+        ]
 
     def _slots(self):
         return [
@@ -628,15 +784,12 @@ class PanelStack(Gtk.Box):
         ]
 
     def _effective_stretch(self):
-        """The panel that takes up the spare height right now."""
-        wanted = self.get_stretch()
-        if wanted in self._slots() and wanted._can_stretch():
-            return wanted
-        return None
+        """Deprecated: all visible Proportional panels share spare height."""
+        return self._proportional_slots()
 
     def is_stretch_active(self, widget):
-        """If the panel takes up the spare height right now."""
-        return widget is not None and widget is self._effective_stretch()
+        """Deprecated alias for testing active Proportional panels."""
+        return widget in self._proportional_slots()
 
     def reorder_child(self, child, position):
         self._resize_state = None
@@ -644,34 +797,10 @@ class PanelStack(Gtk.Box):
         self._update_grips()
         self.queue_resize()
 
-    def _ensure_stretch_available(self, slot):
-        if (
-            self._enforcing_stretch
-            or not isinstance(slot, PanelSlot)
-            or slot is not self.get_stretch()
-        ):
-            return
-
-        self._enforcing_stretch = True
-        try:
-            panel = slot.panel
-            if not panel.get_visible():
-                panel.set_visible(True)
-            if not slot.get_visible():
-                slot.set_visible(True)
-            if not slot._can_stretch():
-                if slot._on_expand is not None:
-                    slot._on_expand()
-                elif panel.find_property("expanded") is not None:
-                    panel.set_expanded(True)
-        finally:
-            self._enforcing_stretch = False
-
     def _on_panel_changed(self, _panel, pspec, slot):
         self._on_child_changed(slot, pspec)
 
     def _on_child_changed(self, widget, _pspec):
-        self._ensure_stretch_available(widget)
         self._resize_state = None
         self._update_grips()
         self.queue_resize()
@@ -682,20 +811,18 @@ class PanelStack(Gtk.Box):
         return [child for child in self.get_children() if child.get_visible()]
 
     def _grip_layout(self):
-        """Which edges of which slots have a handle: {slot: (top, bottom)}."""
-        children = self._visible_children()
-        stretch = self._effective_stretch()
+        """Which edges of fixed panels have a handle."""
         layout = {}
-        for index, child in enumerate(children):
-            if not isinstance(child, PanelSlot):
-                continue
-            edges = (False, False)
-            if stretch is not None and child is not stretch:
-                above = index < children.index(stretch)
-                edge = Gtk.PositionType.BOTTOM if above else Gtk.PositionType.TOP
-                if child.has_grip(edge):
-                    edges = (False, True) if above else (True, False)
-            layout[child] = edges
+        for child in self._visible_children():
+            if isinstance(child, PanelSlot):
+                if child.get_mode() == FIXED:
+                    layout[child] = (
+                        (True, False)
+                        if child._grip_edge == Gtk.PositionType.TOP
+                        else (False, True)
+                    )
+                else:
+                    layout[child] = (False, False)
         return layout
 
     def _state_key(self):
@@ -706,14 +833,21 @@ class PanelStack(Gtk.Box):
                 (
                     child,
                     child.get_visible(),
-                    child._can_stretch() if isinstance(child, PanelSlot) else None,
+                    child.get_mode() if isinstance(child, PanelSlot) else None,
+                    child.get_size_spec() if isinstance(child, PanelSlot) else None,
+                    child.get_weight() if isinstance(child, PanelSlot) else None,
                 )
                 for child in self.get_children()
             ),
         )
 
     def _state(self):
-        return self._grip_layout(), self.get_stretch(), self._effective_stretch()
+        modes = tuple(
+            (child, child.get_mode(), child.get_size_spec(), child.get_weight())
+            for child in self.get_children()
+            if isinstance(child, PanelSlot)
+        )
+        return self._grip_layout(), modes
 
     def _update_grips(self):
         if self._grip_source:
@@ -763,14 +897,29 @@ class PanelStack(Gtk.Box):
         minimum, _natural = child.get_preferred_height()
         return minimum
 
-    def _base_heights(self, children, parent_height, stretch):
+    def _base_heights(self, children, parent_height, size_overrides=None):
         bases = {}
         minimums = {}
+        size_overrides = size_overrides or {}
         for child in children:
             minimum = self._minimum_height(child)
             minimums[child] = minimum
-            if child is stretch:
-                bases[child] = minimum
+            if isinstance(child, PanelSlot) and child._mode_option is not None:
+                if child in size_overrides:
+                    bases[child] = max(minimum, size_overrides[child])
+                elif child.get_mode() == PROPORTIONAL:
+                    if child._can_stretch():
+                        bases[child] = minimum
+                    else:
+                        bases[child] = max(
+                            minimum, child._compact_height() or child._natural_height()
+                        )
+                elif callable(child._share_wanted) and not child._share_wanted():
+                    bases[child] = max(
+                        minimum, child._compact_height() or child._natural_height()
+                    )
+                else:
+                    bases[child] = math.ceil(max(minimum, child.get_size_px()))
             elif isinstance(child, PanelSlot):
                 bases[child] = (
                     _preferred_share_height(parent_height, child._fraction, minimum)
@@ -795,8 +944,10 @@ class PanelStack(Gtk.Box):
             shares[item] += 1
         return shares
 
-    def _layout_heights(self, children, available, parent_height, stretch):
-        bases, minimums = self._base_heights(children, parent_height, stretch)
+    def _layout_heights(
+        self, children, available, parent_height, size_overrides=None
+    ):
+        bases, minimums = self._base_heights(children, parent_height, size_overrides)
         heights = dict(bases)
         overflow = max(0, sum(heights.values()) - available)
         shrinkable = [child for child in children if heights[child] > minimums[child]]
@@ -810,8 +961,15 @@ class PanelStack(Gtk.Box):
             shrinkable = [
                 child for child in shrinkable if heights[child] > minimums[child]
             ]
-        if stretch in heights:
-            heights[stretch] += max(0, available - sum(heights.values()))
+        proportional = [
+            child
+            for child in children
+            if isinstance(child, PanelSlot) and child in self._proportional_slots()
+        ]
+        weights = {child: child.get_weight() for child in proportional}
+        extra = max(0, available - sum(heights.values()))
+        for child, share in self._distribute(extra, proportional, weights).items():
+            heights[child] += share
         return heights, bases, minimums
 
     def do_size_allocate(self, allocation):
@@ -841,20 +999,22 @@ class PanelStack(Gtk.Box):
             - spacing * max(0, len(children) - 1),
         )
         parent_height = max(1, allocation.height)
-        stretch = self._effective_stretch()
 
         state = self._resize_state
         if state is not None and state["parent_height"] == parent_height:
             heights = state["heights"]
-            bases, _minimums = self._base_heights(children, parent_height, stretch)
+            bases, _minimums = self._base_heights(
+                children, parent_height, state["size_overrides"]
+            )
         else:
             if state is not None:
                 self._resize_state = None
             heights, bases, _minimums = self._layout_heights(
-                children, available, parent_height, stretch
+                children, available, parent_height
             )
         self._last_heights = heights
         self._last_bases = bases
+        self._last_available = available
 
         cursor = allocation.y + border
         for child in children:
@@ -882,33 +1042,31 @@ class PanelStack(Gtk.Box):
 
     # --- resizing
 
-    def _resize_donor(self, slot, edge):
-        """The panel that gives or takes the height when `slot`'s `edge` moves."""
-        children = self._visible_children()
-        stretch = self._effective_stretch()
-        if slot not in children or stretch is None or stretch is slot:
-            return None
-        index = children.index(slot)
-        side = (
-            children[:index] if edge == Gtk.PositionType.TOP else children[index + 1 :]
-        )
-        return stretch if stretch in side else None
-
     def begin_resize(self, slot, edge):
-        stretch = self._resize_donor(slot, edge)
         heights = dict(self._last_heights)
-        if stretch is None or slot not in heights or stretch not in heights:
+        if (
+            slot not in heights
+            or not isinstance(slot, PanelSlot)
+            or slot.get_mode() != FIXED
+            or edge not in self.grip_edges(slot)
+        ):
             return False
+        proportional = self._proportional_slots()
+        blank = max(0, self._last_available - sum(heights.values()))
+        room = blank + sum(
+            max(0, heights[item] - item._minimum_height()) for item in proportional
+        )
         self._resize_state = {
             "slot": slot,
             "edge": edge,
-            "stretch": stretch,
             "parent_height": max(1, self.get_allocated_height()),
+            "available": self._last_available,
             "start_heights": heights,
             "heights": dict(heights),
+            "size_overrides": {slot: heights[slot]},
             "start": heights[slot],
             "minimum": slot._minimum_height(),
-            "room": max(0, heights[stretch] - self._minimum_height(stretch)),
+            "room": room,
         }
         return True
 
@@ -925,28 +1083,23 @@ class PanelStack(Gtk.Box):
         height = min(
             self.resize_limit(slot), max(state["minimum"], int(requested_height))
         )
-        start_heights = state["start_heights"]
-        heights = dict(start_heights)
-        heights[slot] = height
-        heights[state["stretch"]] = start_heights[state["stretch"]] - (
-            height - state["start"]
+        state["size_overrides"][slot] = height
+        heights, _bases, _minimums = self._layout_heights(
+            self._visible_children(),
+            state["available"],
+            state["parent_height"],
+            state["size_overrides"],
         )
         state["heights"] = heights
         state["edge"] = edge
-        # Not `set_fraction()`: that asks for the size of the whole window to
-        # be worked out again, for every move of the pointer, and the stack
-        # does not use what the slot asks for while it is being dragged.
-        slot._fraction = min(1.0, max(0.0, height / state["parent_height"]))
         self.queue_allocate()
 
     def commit_resize(self, slot):
         state = self._resize_state
         if state is None or state["slot"] is not slot:
             return
-        # Only what was dragged is a setting. The stretch panel has what is left.
         if state["heights"][slot] != state["start"]:
-            slot._fraction = state["heights"][slot] / state["parent_height"]
-            slot._save_fraction()
+            slot.set_size_spec(f"{state['heights'][slot]}px")
         self._resize_state = None
         self.queue_resize()
 

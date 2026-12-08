@@ -12,9 +12,7 @@ from gi.repository import Gio, Gtk, GObject
 
 from quodlibet import _, qltk
 from quodlibet.qltk.notif import StatusBar, TaskController
-from quodlibet.qltk.panelslot import PanelStack
 from quodlibet.qltk.x import HighlightToggleButton
-from quodlibet.util import connect_destroy
 
 
 class QueueButton(HighlightToggleButton):
@@ -50,17 +48,7 @@ class QueueButton(HighlightToggleButton):
         )
         self.connect("toggled", self._on_toggled)
 
-        self._stack = (
-            queue_slot.get_parent()
-            if queue_slot is not None
-            and isinstance(queue_slot.get_parent(), PanelStack)
-            else None
-        )
-        if self._stack is not None:
-            connect_destroy(
-                self._stack, "layout-changed", self._on_layout_changed
-            )
-        self._update_interaction()
+        self.set_tooltip_text(_("Toggle queue visibility"))
 
     def _on_toggled(self, button):
         visible = button.get_active()
@@ -68,22 +56,6 @@ class QueueButton(HighlightToggleButton):
             self._queue.set_visible(visible)
         elif not self._queue_slot.set_panel_visible(visible):
             button.set_active(self._queue.get_visible())
-
-    def _on_layout_changed(self, _stack):
-        self._update_interaction()
-
-    def _update_interaction(self):
-        stretch = (
-            self._stack is not None
-            and self._stack.is_stretch(self._queue_slot)
-        )
-        self.set_sensitive(not stretch)
-        self.set_tooltip_text(
-            _("The queue cannot be hidden while it is the stretch panel")
-            if stretch
-            else _("Toggle queue visibility")
-        )
-
 
 class UtilityPanel(Gtk.HBox):
     """A strip of auxiliary controls and status information.

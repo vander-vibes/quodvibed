@@ -13,21 +13,31 @@ panel, draw a border around it, or move it up and down.
 Panels are discovered by walking the main window's widget tree, so a new panel
 shows up here as soon as its class is defined in `quodlibet.qltk.panels`.
 Visibility, borders, and moves are undone when the plugin is disabled.
-Which panel stretches is saved. The queue is shown or hidden through its
-own setting, which is saved and restored when the plugin is disabled.
+Sizing modes, sizes, and Proportional weights are saved. The queue is shown or
+hidden through its own setting, which is saved and restored when the plugin is
+disabled.
 
 Every panel has its own place in the main box, so every panel can be moved.
 """
 
+import re
 import weakref
 from dataclasses import dataclass
+from decimal import Decimal
 
 from gi.repository import Gdk, Gtk
 
 from quodlibet import _, app, util
 from quodlibet.plugins.events import EventPlugin
 from quodlibet.qltk import Icons
-from quodlibet.qltk.panelslot import PanelSlot, PanelStack
+from quodlibet.qltk.panelslot import (
+    FIXED,
+    PROPORTIONAL,
+    SIZING_MODES,
+    PanelSlot,
+    PanelStack,
+    parse_size_spec,
+)
 
 PANELS_PACKAGE = "quodlibet.qltk.panels"
 
@@ -87,6 +97,10 @@ class Entry:
     def tooltip(self) -> str:
         cls = type(self.widget)
         return f"{cls.__module__}.{cls.__name__}"
+
+    @property
+    def display_title(self) -> str:
+        return self.title.removesuffix("Panel")
 
 
 def is_panel(widget: Gtk.Widget) -> bool:
@@ -161,7 +175,7 @@ def is_stretch(entry: Entry) -> bool:
 
 
 def stretch_status(entry: Entry) -> str:
-    """Whether this panel is the selected absorber."""
+    """Compatibility status for whether this panel is Proportional."""
     stack = entry.slot.get_parent()
     if not isinstance(stack, PanelStack):
         return "off"
@@ -170,22 +184,27 @@ def stretch_status(entry: Entry) -> str:
     return "off"
 
 
-def grip_text(entry: Entry) -> str:
-    """The edges of the panel that have a resize handle now, as arrows."""
-    stack = entry.slot.get_parent()
-    if not isinstance(stack, PanelStack):
-        return "–"
-    edges = stack.grip_edges(entry.slot)
-    text = ("▲" if Gtk.PositionType.TOP in edges else "") + (
-        "▼" if Gtk.PositionType.BOTTOM in edges else ""
-    )
-    return text or "–"
+_SIZE_VALUE_RE = re.compile(
+    r"^\s*(?P<value>(?:\d+(?:\.\d*)?|\.\d+))\s*(?P<unit>[a-zA-Z]*)\s*$"
+)
+
+
+def _step_size_spec(value: str, amount: int, panel: Gtk.Widget) -> str:
+    match = _SIZE_VALUE_RE.fullmatch(value)
+    if match is None:
+        raise ValueError("Enter a non-negative size such as 180, 12pt, or 10em")
+    parse_size_spec(value, panel)
+    number = max(Decimal(0), Decimal(match.group("value")) + amount)
+    formatted = format(number, "f")
+    if "." in formatted:
+        formatted = formatted.rstrip("0").rstrip(".")
+    return f"{formatted}{match.group('unit')}"
 
 
 def set_stretch(entry: Entry):
     stack = entry.slot.get_parent()
-    if isinstance(stack, PanelStack):
-        stack.set_stretch(entry.slot)
+    if isinstance(stack, PanelStack) and isinstance(entry.slot, PanelSlot):
+        entry.slot.set_mode(PROPORTIONAL)
 
 
 def set_border(entry: Entry, on: bool):
@@ -204,8 +223,6 @@ def set_shown(entry: Entry, shown: bool):
     container = entry.container
     if shown == container.get_visible():
         return True
-    if not shown and is_stretch(entry):
-        return False
 
     context = container.get_style_context()
     if shown:
@@ -312,6 +329,7 @@ class PanelList(Gtk.Box):
         self._plugin_cls = plugin_cls
         self._table = None
         self._rows = []
+        self._step_shift = {}
         self._stack = None
         self._stack_handler = 0
 
@@ -363,37 +381,42 @@ class PanelList(Gtk.Box):
     def _on_layout_changed(self, _stack):
         self._update_status()
 
-    def _update_status(self):
-        """Show what the choice and the handles really are, without a rebuild."""
-        tips = {
-            "on": _("Takes up the height that the other panels do not"),
-            "idle": _(
-                "Set to take up the spare height, but it cannot now: it has "
-                "no available height"
-            ),
-            "off": _("Keeps the height it was given"),
-        }
-        for entry, visible, stretch, handler, handles in self._rows:
-            status = stretch_status(entry)
+    def _update_status(self, force_entry=None):
+        """Show panel mode, configured value, and visibility."""
+        for entry, visible, mode_control, mode_handler, value_entry in self._rows:
             visible.set_active(entry.container.get_visible())
-            visible.set_sensitive(not is_stretch(entry))
-            visible.set_tooltip_text(
-                _("The selected stretch panel must stay visible")
-                if is_stretch(entry)
-                else ""
+            mode = entry.slot.get_mode() if isinstance(entry.slot, PanelSlot) else FIXED
+            mode_control.handler_block(mode_handler)
+            mode_control.set_active_id(mode)
+            mode_control.handler_unblock(mode_handler)
+            if isinstance(entry.slot, PanelSlot):
+                update_value = entry is force_entry or not value_entry.has_focus()
+                if update_value:
+                    if mode == PROPORTIONAL:
+                        value = f"{entry.slot.get_weight():g}%"
+                    else:
+                        value = entry.slot.get_size_spec() or (
+                            f"{entry.slot.get_size_px():g}px"
+                        )
+                    value_entry.set_text(value)
+                    value_entry.get_style_context().remove_class("error")
+                if update_value or not value_entry.get_style_context().has_class(
+                    "error"
+                ):
+                    value_entry.set_tooltip_text(self._value_tooltip(mode))
+
+    @staticmethod
+    def _value_tooltip(mode):
+        if mode == PROPORTIONAL:
+            return _(
+                "Relative weight from 0 to 100. Click − or + to adjust; "
+                "Shift-click changes the value by 10."
             )
-            stretch.handler_block(handler)
-            stretch.set_active(is_stretch(entry))
-            stretch.handler_unblock(handler)
-            stretch.set_inconsistent(status == "idle")
-            stretch.set_tooltip_text(tips[status])
-            text = grip_text(entry)
-            handles.set_text(text)
-            handles.set_tooltip_text(
-                _("Edge of the panel with a resize handle: ▲ top, ▼ bottom")
-                if text != "–"
-                else _("No resize handle: this is the panel that stretches")
-            )
+        return _(
+            "Size; bare numbers use logical pixels. Units: px, pt, pc, in, "
+            "cm, mm, em, rem, ex, ch. Click − or + to adjust; Shift-click "
+            "changes the value by 10."
+        )
 
     def refresh(self):
         """Rebuild the table from the current state of the window"""
@@ -404,6 +427,7 @@ class PanelList(Gtk.Box):
             self._table.destroy()
             self._table = None
         self._rows = []
+        self._step_shift.clear()
 
         window = app.window
         self._restore.set_sensitive(window is not None and has_moved())
@@ -423,50 +447,75 @@ class PanelList(Gtk.Box):
         grid = Gtk.Grid(column_spacing=12, row_spacing=6)
 
         headers = [
+            _("Move"),
             _("#"),
             _("Panel"),
             _("Visible"),
-            _("Stretch"),
+            _("Sizing"),
             _("Border"),
-            _("Move"),
-            _("Handles"),
         ]
         for column, text in enumerate(headers):
             header = Gtk.Label(xalign=0)
             header.set_markup(f"<b>{util.escape(text)}</b>")
             grid.attach(header, column, 0, 1, 1)
 
-        group = None
         for row, entry in enumerate(entries, start=1):
+            grid.attach(self._build_move_buttons(entry), 0, row, 1, 1)
+
             number = Gtk.Label(label=str(row), xalign=1)
             title = Gtk.Label(xalign=0, hexpand=True)
             title.set_tooltip_text(entry.tooltip)
-            grid.attach(number, 0, row, 1, 1)
-            grid.attach(title, 1, row, 1, 1)
-
-            title.set_text(entry.title)
+            grid.attach(number, 1, row, 1, 1)
+            grid.attach(title, 2, row, 1, 1)
+            title.set_text(entry.display_title)
 
             visible = Gtk.CheckButton(active=entry.container.get_visible())
-            visible.set_sensitive(not is_stretch(entry))
             visible.connect("toggled", self._on_visible_toggled, entry)
-            grid.attach(visible, 2, row, 1, 1)
+            grid.attach(visible, 3, row, 1, 1)
 
-            stretch = Gtk.RadioButton.new_from_widget(group)
-            group = group or stretch
-            stretch.set_active(is_stretch(entry))
-            stretch.set_sensitive(isinstance(entry.slot.get_parent(), PanelStack))
-            handler = stretch.connect("toggled", self._on_stretch_toggled, entry)
-            grid.attach(stretch, 3, row, 1, 1)
+            sizing = Gtk.Box(spacing=2)
+            mode_control = Gtk.ComboBoxText()
+            for mode in SIZING_MODES:
+                mode_control.append(mode, _(mode.capitalize()))
+            mode_control.set_active_id(
+                entry.slot.get_mode() if isinstance(entry.slot, PanelSlot) else FIXED
+            )
+            mode_handler = mode_control.connect(
+                "changed", self._on_mode_changed, entry
+            )
+            sizing.pack_start(mode_control, False, True, 0)
+
+            value_entry = Gtk.Entry(width_chars=7)
+            value_entry.set_tooltip_text(self._value_tooltip(mode_control.get_active_id()))
+            value_entry.connect("activate", self._on_value_changed, entry)
+            value_entry.connect("focus-out-event", self._on_value_changed, entry)
+            value_entry.connect("changed", self._on_value_text_changed)
+            sizing.pack_start(value_entry, False, True, 0)
+
+            steppers = Gtk.Box()
+            steppers.get_style_context().add_class("linked")
+            for label, tooltip, direction in [
+                ("−", _("Decrease value"), -1),
+                ("+", _("Increase value"), 1),
+            ]:
+                step_button = Gtk.Button.new_with_label(label)
+                step_button.set_tooltip_text(
+                    f"{tooltip} ({_('Shift-click for 10')})"
+                )
+                step_button.connect("button-press-event", self._on_step_button_press)
+                step_button.connect(
+                    "clicked", self._on_step_clicked, entry, value_entry, direction
+                )
+                steppers.pack_start(step_button, False, True, 0)
+            sizing.pack_start(steppers, False, True, 0)
+
+            grid.attach(sizing, 4, row, 1, 1)
 
             border = Gtk.CheckButton(active=has_border(entry))
             border.connect("toggled", self._on_border_toggled, entry)
-            grid.attach(border, 4, row, 1, 1)
+            grid.attach(border, 5, row, 1, 1)
 
-            grid.attach(self._build_move_buttons(entry), 5, row, 1, 1)
-
-            handles = Gtk.Label(xalign=0.5)
-            grid.attach(handles, 6, row, 1, 1)
-            self._rows.append((entry, visible, stretch, handler, handles))
+            self._rows.append((entry, visible, mode_control, mode_handler, value_entry))
 
         return grid
 
@@ -499,9 +548,65 @@ class PanelList(Gtk.Box):
         if not set_shown(entry, button.get_active()):
             button.set_active(True)
 
-    def _on_stretch_toggled(self, button, entry):
-        if button.get_active():
-            set_stretch(entry)
+    def _on_mode_changed(self, control, entry):
+        if isinstance(entry.slot, PanelSlot):
+            entry.slot.set_mode(control.get_active_id())
+            self._update_status(force_entry=entry)
+
+    def _on_value_changed(self, control, entry, *args):
+        if isinstance(entry.slot, PanelSlot):
+            try:
+                mode = entry.slot.get_mode()
+                if mode == PROPORTIONAL:
+                    value = control.get_text().strip()
+                    if value.endswith("%"):
+                        value = value[:-1].strip()
+                    entry.slot.set_weight(float(value))
+                else:
+                    entry.slot.set_size_spec(control.get_text())
+            except ValueError as error:
+                control.get_style_context().add_class("error")
+                control.set_tooltip_text(str(error))
+                return False
+            control.get_style_context().remove_class("error")
+            control.set_tooltip_text(self._value_tooltip(mode))
+            if mode == PROPORTIONAL:
+                control.set_text(f"{entry.slot.get_weight():g}%")
+            else:
+                control.set_text(entry.slot.get_size_spec())
+        return False
+
+    def _on_value_text_changed(self, value_entry):
+        value_entry.set_width_chars(max(7, len(value_entry.get_text())))
+
+    def _on_step_button_press(self, button, event):
+        self._step_shift[button] = bool(event.state & Gdk.ModifierType.SHIFT_MASK)
+        return False
+
+    def _on_step_clicked(self, button, entry, value_entry, direction):
+        if isinstance(entry.slot, PanelSlot):
+            step = 10 if self._step_shift.pop(button, False) else 1
+            mode = entry.slot.get_mode()
+            try:
+                if mode == PROPORTIONAL:
+                    value = value_entry.get_text().strip()
+                    if value.endswith("%"):
+                        value = value[:-1].strip()
+                    weight = float(value) + direction * step
+                    entry.slot.set_weight(min(100, max(0, weight)))
+                    value_entry.set_text(f"{entry.slot.get_weight():g}%")
+                else:
+                    size_spec = _step_size_spec(
+                        value_entry.get_text(), direction * step, entry.widget
+                    )
+                    entry.slot.set_size_spec(size_spec)
+                    value_entry.set_text(size_spec)
+            except ValueError as error:
+                value_entry.get_style_context().add_class("error")
+                value_entry.set_tooltip_text(str(error))
+                return
+            value_entry.get_style_context().remove_class("error")
+            value_entry.set_tooltip_text(self._value_tooltip(mode))
 
     def _on_border_toggled(self, button, entry):
         set_border(entry, button.get_active())
@@ -512,10 +617,9 @@ class PanelDebugger(EventPlugin):
     PLUGIN_NAME = _("Panel Debugger")
     PLUGIN_DESC = _(
         "Lists the panels of the main window, top to bottom. Each panel can be "
-        "hidden, have a border drawn around it, or be moved up and down, and one "
-        "of them takes up the height that the others do not. Which one is saved; "
-        "other changes are undone when the plugin is disabled. Every panel but "
-        "that one has a handle for resizing it."
+        "hidden, have a border drawn around it, moved, or assigned a sizing mode. "
+        "Locked and Fixed panels keep their size; Proportional panels share the "
+        "remaining space. Sizing choices are saved when the plugin is disabled."
     )
     PLUGIN_ICON = Icons.APPLICATION_UTILITIES
 
