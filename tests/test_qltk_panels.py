@@ -1054,6 +1054,45 @@ class TPanelStackResizing(TestCase):
                 self.stack.cancel_resize(slot)
                 pump()
 
+    def test_grip_motion_coalesces_and_release_applies_latest_position(self):
+        self.window.queue_panel.set_expanded(True)
+        pump()
+        slot = self.window.queue_slot
+        grip = slot._grips[Gtk.PositionType.TOP]
+        start = slot.get_allocated_height()
+
+        assert slot._on_press(grip, SimpleNamespace(button=1, y_root=100))
+        assert slot._on_motion(grip, SimpleNamespace(y_root=95))
+        tick_id = self.stack._resize_tick
+        assert tick_id
+        for y_root in (90, 80):
+            assert slot._on_motion(grip, SimpleNamespace(y_root=y_root))
+        state = self.stack._resize_state
+        assert self.stack._resize_tick == tick_id
+        assert state["heights"][slot] == start
+        assert state["pending_resize"] == (Gtk.PositionType.TOP, start + 20)
+
+        assert slot._on_release(grip, SimpleNamespace(button=1, y_root=80))
+        assert self.stack._resize_state is None
+        assert self.stack._resize_tick == 0
+        assert config.get("memory", "queue_panel_size") == f"{start + 20}px"
+
+    def test_cancelling_a_queued_resize_discards_its_pending_position(self):
+        self.window.queue_panel.set_expanded(True)
+        pump()
+        slot = self.window.queue_slot
+        start = slot.get_allocated_height()
+        assert self.stack.begin_resize(slot, Gtk.PositionType.TOP)
+        self.stack.queue_resize_slot(slot, Gtk.PositionType.TOP, start + 20)
+        assert self.stack._resize_tick
+
+        self.stack.cancel_resize(slot)
+        assert self.stack._resize_state is None
+        assert self.stack._resize_tick == 0
+        pump()
+        assert slot.get_allocated_height() == start
+        assert not config.has_option("memory", "queue_panel_size")
+
     def test_a_drag_only_saves_the_dragged_panel(self):
         self.window.queue_panel.set_expanded(True)
         pump()

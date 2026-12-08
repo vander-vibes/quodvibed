@@ -642,7 +642,7 @@ class PanelSlot(Gtk.Bin):
         parent = self.get_parent()
         if isinstance(parent, PanelStack):
             self._dragged |= abs(delta) >= 3
-            parent.resize_slot(self, edge, height)
+            parent.queue_resize_slot(self, edge, height)
             return True
         minimum = self._minimum_height()
         maximum = max(minimum, self._maximum_height(parent_height))
@@ -716,6 +716,7 @@ class PanelStack(Gtk.Box):
         self._last_bases = {}
         self._last_available = 0
         self._resize_state = None
+        self._resize_tick = 0
         self._applied_state = None
         self._applied_key = None
         self._grip_source = 0
@@ -725,6 +726,16 @@ class PanelStack(Gtk.Box):
         if self._grip_source:
             GLib.source_remove(self._grip_source)
             self._grip_source = 0
+        self._remove_resize_tick()
+
+    def _remove_resize_tick(self):
+        if self._resize_tick:
+            self.remove_tick_callback(self._resize_tick)
+            self._resize_tick = 0
+
+    def _clear_resize_state(self):
+        self._remove_resize_tick()
+        self._resize_state = None
 
     @staticmethod
     def _panel_name(widget):
@@ -792,7 +803,7 @@ class PanelStack(Gtk.Box):
         return widget in self._proportional_slots()
 
     def reorder_child(self, child, position):
-        self._resize_state = None
+        self._clear_resize_state()
         super().reorder_child(child, position)
         self._update_grips()
         self.queue_resize()
@@ -801,7 +812,7 @@ class PanelStack(Gtk.Box):
         self._on_child_changed(slot, pspec)
 
     def _on_child_changed(self, widget, _pspec):
-        self._resize_state = None
+        self._clear_resize_state()
         self._update_grips()
         self.queue_resize()
 
@@ -1008,7 +1019,7 @@ class PanelStack(Gtk.Box):
             )
         else:
             if state is not None:
-                self._resize_state = None
+                self._clear_resize_state()
             heights, bases, _minimums = self._layout_heights(
                 children, available, parent_height
             )
@@ -1076,10 +1087,35 @@ class PanelStack(Gtk.Box):
             return slot._minimum_height()
         return state["start"] + state["room"]
 
+    def queue_resize_slot(self, slot, edge, requested_height):
+        """Apply only the latest grip position once per frame."""
+        state = self._resize_state
+        if state is None or state["slot"] is not slot:
+            return
+        state["pending_resize"] = (edge, requested_height)
+        if not self._resize_tick:
+            self._resize_tick = self.add_tick_callback(self._on_resize_tick)
+
+    def _on_resize_tick(self, _widget, _frame_clock, _user_data=None):
+        self._resize_tick = 0
+        self._apply_pending_resize()
+        return False
+
+    def _apply_pending_resize(self):
+        state = self._resize_state
+        if state is None:
+            return
+        pending = state.pop("pending_resize", None)
+        if pending is not None:
+            edge, requested_height = pending
+            self.resize_slot(state["slot"], edge, requested_height)
+
     def resize_slot(self, slot, edge, requested_height):
         state = self._resize_state
         if state is None or state["slot"] is not slot:
             return
+        self._remove_resize_tick()
+        state.pop("pending_resize", None)
         height = min(
             self.resize_limit(slot), max(state["minimum"], int(requested_height))
         )
@@ -1098,6 +1134,10 @@ class PanelStack(Gtk.Box):
         state = self._resize_state
         if state is None or state["slot"] is not slot:
             return
+        self._apply_pending_resize()
+        state = self._resize_state
+        if state is None or state["slot"] is not slot:
+            return
         if state["heights"][slot] != state["start"]:
             slot.set_size_spec(f"{state['heights'][slot]}px")
         self._resize_state = None
@@ -1105,5 +1145,5 @@ class PanelStack(Gtk.Box):
 
     def cancel_resize(self, slot):
         if self._resize_state is not None and self._resize_state["slot"] is slot:
-            self._resize_state = None
+            self._clear_resize_state()
             self.queue_resize()
