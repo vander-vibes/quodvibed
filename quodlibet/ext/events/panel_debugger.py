@@ -529,7 +529,12 @@ class PanelList(Gtk.Box):
             entry.slot.set_mode(control.get_active_id())
             self._update_status(force_entry=entry)
 
-    def _on_value_changed(self, control, entry, *args):
+    def _on_value_changed(self, control, entry_or_event, *args):
+        # activate passes (entry_widget, panel_entry)
+        # focus-out-event passes (entry_widget, event, panel_entry)
+        entry = args[-1] if args else entry_or_event
+        if not hasattr(entry, "slot"):
+            return False
         if isinstance(entry.slot, PanelSlot):
             try:
                 mode = entry.slot.get_mode()
