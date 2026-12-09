@@ -20,6 +20,7 @@ panel, so it looks for the panel inside the slot instead.
 
 import math
 import re
+import weakref
 
 from gi.repository import Gdk, GLib, GObject, Gtk, Pango
 
@@ -30,14 +31,14 @@ FIXED = "fixed"
 PROPORTIONAL = "proportional"
 SIZING_MODES = (LOCKED, FIXED, PROPORTIONAL)
 
-_SIZE_RE = re.compile(
+SIZE_SPEC_RE = re.compile(
     r"^\s*(?P<value>(?:\d+(?:\.\d*)?|\.\d+))\s*(?P<unit>[a-zA-Z]*)\s*$"
 )
 
 
 def parse_size_spec(value, widget=None):
     """Convert a panel size to logical pixels; bare numbers mean pixels."""
-    match = _SIZE_RE.fullmatch(str(value))
+    match = SIZE_SPEC_RE.fullmatch(str(value))
     if match is None:
         raise ValueError("Enter a non-negative size such as 180, 12pt, or 10em")
 
@@ -95,7 +96,9 @@ class _Grip(Gtk.EventBox):
     def _on_realize(self, widget):
         window = self.get_window()
         if window is not None:
-            window.set_cursor(Gdk.Cursor.new(Gdk.CursorType.SB_V_DOUBLE_ARROW))
+            window.set_cursor(
+                Gdk.Cursor.new_from_name(window.get_display(), "ns-resize")
+            )
 
 
 class PanelSlot(Gtk.Bin):
@@ -243,22 +246,31 @@ class PanelSlot(Gtk.Bin):
     def set_size_spec(self, value, *, persist=True):
         spec = str(value).strip()
         size = parse_size_spec(spec, self.panel)
-        if spec == self._size_spec:
-            return size
+        unchanged = spec == self._size_spec
         self._size_spec = spec
+        # Also when unchanged: a live (unsaved) value set during a drag must
+        # still be saved when the drag is committed.
         if persist and self._size_option is not None:
             config.set(self._section, self._size_option, spec)
+        if unchanged:
+            return size
         self.queue_resize()
         parent = self.get_parent()
         if isinstance(parent, PanelStack):
-            if self._dragging:
-                # During an active drag, keep resize state (window-fit drag uses it)
-                # but refresh grip/layout when needed.
+            if parent.is_resizing(self):
+                # During an active resize, keep its state (the window-fit
+                # logic uses it) but refresh the grips when needed.
                 if parent._state_key() != parent._applied_key:
                     parent._schedule_grip_update()
             else:
                 parent._on_child_changed(self, None)
         return size
+
+    def _reset_size_spec(self, spec):
+        """Put back a size spec as it was, without saving it."""
+        if spec != self._size_spec:
+            self._size_spec = spec
+            self.queue_resize()
 
     def get_weight(self):
         return self._weight
@@ -281,14 +293,13 @@ class PanelSlot(Gtk.Bin):
         """Show or hide the panel and keep the slot in sync."""
         visible = bool(visible)
         if self.panel.get_visible() == visible and self.get_visible() == visible:
-            return True
+            return
         if visible:
             self.panel.show()
             self.show()
         else:
             self.panel.hide()
             self.hide()
-        return True
 
     def _parent_height(self):
         parent = self.get_parent()
@@ -315,11 +326,6 @@ class PanelSlot(Gtk.Bin):
                 _label_minimum, label_natural = label.get_preferred_height()
                 return label_natural
         return None
-
-    def has_grip(self, edge):
-        """If this slot has a handle on `edge` at all (not if it is shown)."""
-
-        return edge in self._grips
 
     def get_grip_edges(self):
         """The edges whose handle is currently shown (the stack decides)."""
@@ -447,9 +453,8 @@ class PanelSlot(Gtk.Bin):
         if self._restore_size_spec_set and not self._dragged:
             # A click, not a drag: the panel goes back to the size it had
             # before it was pulled out, and the setting stays untouched.
-            self._size_spec = self._restore_size_spec
-            self.queue_resize()
             parent.cancel_resize(self)
+            self._reset_size_spec(self._restore_size_spec)
         elif self._dragged:
             parent.commit_resize(self)
         else:
@@ -476,60 +481,37 @@ class PanelStack(Gtk.Box):
     `layout-changed` is emitted when panel modes, visibility, or handles change.
     """
 
-    CONFIG_SECTION = "memory"
-    STRETCH_OPTION = "panel_stretch"
-
     __gsignals__ = {
         "layout-changed": (GObject.SignalFlags.RUN_LAST, None, ()),
     }
 
     def __init__(self):
         super().__init__(orientation=Gtk.Orientation.VERTICAL)
-        self._panels = []
+        self._registered = weakref.WeakSet()
         self._last_heights = {}
-        self._last_bases = {}
         self._last_available = 0
         self._resize_state = None
         self._applied_state = None
         self._applied_key = None
         self._grip_source = 0
         self._fit_source = 0
-        self._fit_release_source = 0
-        self._fit_settle_source = 0
-        self._last_toplevel_height = 0
-        self._external_resize_pending = False
-        self._expected_toplevel_height = None
+        self._window_limit = None
+        self._toplevel = None
+        self._toplevel_handler = 0
         self.connect("destroy", self._on_destroy)
-
-    def _on_destroy(self, _widget):
-        if self._grip_source:
-            GLib.source_remove(self._grip_source)
-            self._grip_source = 0
-        if self._fit_source:
-            GLib.source_remove(self._fit_source)
-            self._fit_source = 0
-        if self._fit_release_source:
-            GLib.source_remove(self._fit_release_source)
-            self._fit_release_source = 0
-        if self._fit_settle_source:
-            GLib.source_remove(self._fit_settle_source)
-            self._fit_settle_source = 0
-
-    @staticmethod
-    def _panel_name(widget):
-        panel = widget.panel if isinstance(widget, PanelSlot) else widget
-        return type(panel).__name__.lower()
+        self.connect("hierarchy-changed", self._on_hierarchy_changed)
 
     def register_panel(self, widget):
-        """Register a direct child."""
-        if widget not in self._panels:
-            self._panels.append(widget)
+        """Register a direct child. Registering a child twice does nothing."""
+        if widget in self._registered:
+            return
+        self._registered.add(widget)
+        # A slot follows the visibility of its panel, so its own notification
+        # is the one to listen to.
         widget.connect("notify::visible", self._on_child_changed)
         widget.connect("child-notify::position", self._on_child_changed)
-        if isinstance(widget, PanelSlot):
-            widget.panel.connect("notify::visible", self._on_panel_changed, widget)
-            if widget.panel.find_property("expanded"):
-                widget.panel.connect("notify::expanded", self._on_panel_changed, widget)
+        if isinstance(widget, PanelSlot) and widget.panel.find_property("expanded"):
+            widget.panel.connect("notify::expanded", self._on_panel_changed, widget)
         self._update_grips()
         self.queue_resize()
 
@@ -634,96 +616,107 @@ class PanelStack(Gtk.Box):
         self._update_grips()
         return GLib.SOURCE_REMOVE
 
-    def _schedule_fit(self):
-        # Don't fight a user-driven window-manager resize.
-        if self._pointer_button_active():
-            self._external_resize_pending = True
-            self._schedule_fit_after_release()
-            return
-        if self._external_resize_pending:
-            # During some WM resizes button state may be unavailable to GTK.
-            # Wait until the window size stops changing, then snap back.
-            self._schedule_fit_settle(800)
-            return
-        if not self._fit_source:
-            self._fit_source = GLib.idle_add(self._on_fit_idle)
+    def _on_destroy(self, _widget):
+        for source in ("_grip_source", "_fit_source"):
+            if getattr(self, source):
+                GLib.source_remove(getattr(self, source))
+                setattr(self, source, 0)
+        self._watch_toplevel(None)
 
-    def _pointer_button_active(self):
-        try:
-            display = Gdk.Display.get_default()
-            if display is None:
-                return False
-            seat = display.get_default_seat()
-            if seat is None:
-                return False
-            pointer = seat.get_pointer()
-            if pointer is None:
-                return False
-            _screen, _x, _y, state = pointer.get_position()
-        except Exception:
-            return False
-        buttons = (
-            Gdk.ModifierType.BUTTON1_MASK
-            | Gdk.ModifierType.BUTTON2_MASK
-            | Gdk.ModifierType.BUTTON3_MASK
+    # --- fitting the window to the content
+    #
+    # With no Proportional panel nothing absorbs spare height, so the window
+    # is kept exactly as high as its content. The window manager does the
+    # enforcing: the stack gives the window a maximum height (a size hint)
+    # and the window can no longer be made taller than its content. There is
+    # no tracking of the pointer, nor of what the user is doing to the window.
+
+    NO_LIMIT = 32767
+    """The largest size X11 and Wayland can take; used to remove the limit"""
+
+    def _watch_toplevel(self, toplevel):
+        """Follow the window state of `toplevel` (maximized, tiled...)."""
+        if self._toplevel is toplevel:
+            return
+        if self._toplevel is not None and self._toplevel_handler:
+            self._toplevel.disconnect(self._toplevel_handler)
+        self._toplevel = toplevel
+        self._window_limit = None
+        self._toplevel_handler = (
+            toplevel.connect("window-state-event", self._on_window_state)
+            if toplevel is not None
+            else 0
         )
-        return bool(state & buttons)
 
-    def _schedule_fit_after_release(self):
-        if self._fit_settle_source:
-            GLib.source_remove(self._fit_settle_source)
-            self._fit_settle_source = 0
-        if not self._fit_release_source:
-            self._fit_release_source = GLib.timeout_add(50, self._on_fit_release_poll)
-
-    def _on_fit_release_poll(self):
-        if self._pointer_button_active():
-            return GLib.SOURCE_CONTINUE
-        self._fit_release_source = 0
-        # Button released; wait briefly for the WM resize to settle.
-        self._schedule_fit_settle(150)
-        return GLib.SOURCE_REMOVE
-
-    def _schedule_fit_settle(self, delay):
-        if self._fit_settle_source:
-            GLib.source_remove(self._fit_settle_source)
-        self._fit_settle_source = GLib.timeout_add(delay, self._on_fit_settle)
-
-    def _on_fit_settle(self):
-        self._fit_settle_source = 0
-        if self._pointer_button_active():
-            self._schedule_fit_after_release()
-            return GLib.SOURCE_REMOVE
+    def _on_hierarchy_changed(self, _widget, _previous_toplevel):
         toplevel = self.get_toplevel()
-        if isinstance(toplevel, Gtk.Window):
-            height = toplevel.get_allocated_height()
-            if height != self._last_toplevel_height:
-                # Window size is still changing (or changed during the wait);
-                # keep waiting until it stays stable.
-                self._last_toplevel_height = height
-                self._schedule_fit_settle(delay=350)
-                return GLib.SOURCE_REMOVE
-        self._external_resize_pending = False
+        self._watch_toplevel(toplevel if isinstance(toplevel, Gtk.Window) else None)
+        self._schedule_fit()
+
+    def _on_window_state(self, _window, event):
+        if event.changed_mask & self._FIT_STATES:
+            self._schedule_fit()
+        return False
+
+    _FIT_STATES = Gdk.WindowState.FULLSCREEN | Gdk.WindowState.MAXIMIZED
+    if hasattr(Gdk.WindowState, "TILED"):  # GTK >= 3.22
+        _FIT_STATES |= Gdk.WindowState.TILED
+
+    def _schedule_fit(self):
         if not self._fit_source:
             self._fit_source = GLib.idle_add(self._on_fit_idle)
-        return GLib.SOURCE_REMOVE
-
-    def _on_fit_idle(self):
-        self._fit_source = 0
-        self._maybe_fit_window()
-        return GLib.SOURCE_REMOVE
 
     def _window_can_fit(self, window):
+        """If the window can be made as high as the content, and kept so."""
         if not window.get_resizable():
             return False
         gdk_window = window.get_window()
         if gdk_window is None:
             # Not realized yet; safest is to avoid forcing a resize.
             return False
-        state = gdk_window.get_state()
-        fullscreen = bool(state & Gdk.WindowState.FULLSCREEN)
-        maximized = bool(state & Gdk.WindowState.MAXIMIZED)
-        return not (fullscreen or maximized)
+        return not gdk_window.get_state() & self._FIT_STATES
+
+    def _set_window_max_height(self, window, height):
+        """Ask the window manager not to make `window` higher than `height`.
+
+        `None` removes the limit."""
+        limit = self.NO_LIMIT if height is None else max(1, int(height))
+        if limit == self._window_limit:
+            return
+        geometry = Gdk.Geometry()
+        geometry.max_width = self.NO_LIMIT
+        geometry.max_height = limit
+        window.set_geometry_hints(None, geometry, Gdk.WindowHints.MAX_SIZE)
+        self._window_limit = limit
+
+    def _maybe_fit_window(self):
+        toplevel = self.get_toplevel()
+        if not isinstance(toplevel, Gtk.Window) or not toplevel.get_realized():
+            return
+        children = self._visible_children()
+        if (
+            not children
+            or self.proportional_slots()
+            or not self._window_can_fit(toplevel)
+        ):
+            self._set_window_max_height(toplevel, None)
+            return
+
+        # How much height the window currently gives the stack, and so how
+        # much it has to change for the stack to get exactly what it needs.
+        stack_alloc = self.get_allocated_height()
+        if stack_alloc <= 0:
+            return
+        window_height = max(1, toplevel.get_allocated_height())
+        target = max(1, window_height + self._required_height(children) - stack_alloc)
+        self._set_window_max_height(toplevel, target)
+        if abs(target - window_height) >= 2:
+            toplevel.resize(max(1, toplevel.get_allocated_width()), target)
+
+    def _on_fit_idle(self):
+        self._fit_source = 0
+        self._maybe_fit_window()
+        return GLib.SOURCE_REMOVE
 
     def _required_height_from_bases(self, children, bases):
         border = self.get_border_width()
@@ -741,37 +734,6 @@ class PanelStack(Gtk.Box):
     def _required_height(self, children):
         bases, _minimums = self._base_heights(children)
         return self._required_height_from_bases(children, bases)
-
-    def _maybe_fit_window(self):
-        if self.proportional_slots():
-            self._external_resize_pending = False
-            return
-        toplevel = self.get_toplevel()
-        if not isinstance(toplevel, Gtk.Window) or not toplevel.get_realized():
-            return
-        if not self._window_can_fit(toplevel):
-            return
-
-        children = self._visible_children()
-        if not children:
-            return
-
-        required = self._required_height(children)
-        width = max(1, toplevel.get_allocated_width())
-        # Measure how much height the window currently gives the stack, then
-        # adjust the window by the difference so the stack gets exactly what it needs.
-        stack_alloc = self.get_allocated_height()
-        if stack_alloc <= 0:
-            return
-        delta = required - stack_alloc
-        if abs(delta) < 2:
-            self._external_resize_pending = False
-            return
-        window_height = max(1, toplevel.get_allocated_height())
-        target = max(1, window_height + delta)
-        self._expected_toplevel_height = target
-        self._external_resize_pending = False
-        toplevel.resize(width, target)
 
     def grip_edges(self, widget):
         """The edges of `widget` that have a handle now, as `Gtk.PositionType`."""
@@ -869,26 +831,8 @@ class PanelStack(Gtk.Box):
         if not children:
             return
 
-        # Detect external (WM/user) window resizes in the no-proportional case.
-        # Only snap back to fit-to-contents after that interaction settles.
         toplevel = self.get_toplevel()
         window = toplevel if isinstance(toplevel, Gtk.Window) else None
-        if window is not None:
-            window_height = window.get_allocated_height()
-            expected = self._expected_toplevel_height
-            if (
-                window_height > 0
-                and self._last_toplevel_height
-                and window_height != self._last_toplevel_height
-                and not self.proportional_slots()
-                and (expected is None or abs(window_height - expected) > 2)
-            ):
-                self._external_resize_pending = True
-                if self._pointer_button_active():
-                    self._schedule_fit_after_release()
-                else:
-                    self._schedule_fit_settle(800)
-            self._last_toplevel_height = window_height
 
         border = self.get_border_width()
         spacing = self.get_spacing()
@@ -911,7 +855,9 @@ class PanelStack(Gtk.Box):
             state["available"] = available
             bases, _minimums = self._base_heights(children, state["size_overrides"])
             heights = dict(bases)
-        elif state is not None and state.get("parent_height") == max(1, allocation.height):
+        elif state is not None and state.get("parent_height") == max(
+            1, allocation.height
+        ):
             heights = state["heights"]
             bases, _minimums = self._base_heights(children, state["size_overrides"])
         else:
@@ -919,23 +865,19 @@ class PanelStack(Gtk.Box):
                 self._resize_state = None
             heights, bases, _minimums = self._layout_heights(children, available)
         self._last_heights = heights
-        self._last_bases = bases
         self._last_available = available
 
         extra = max(0, available - sum(heights.values()))
         top_offset = 0
-        if extra and not self.proportional_slots():
-            # No proportional panel to absorb spare height: fit the window when
-            # possible, otherwise center the stack in the remaining space.
-            can_fit = window is not None and self._window_can_fit(window)
-            if can_fit:
-                if self._resize_state is None and not self._external_resize_pending:
+        if not self.proportional_slots():
+            # No proportional panel to absorb spare height: the window is fit
+            # to the content when possible (see `_maybe_fit_window()`),
+            # otherwise the stack is centered in the remaining space.
+            if window is not None and self._window_can_fit(window):
+                if self._resize_state is None and sum(bases.values()) != available:
                     self._schedule_fit()
             else:
-                self._external_resize_pending = False
                 top_offset = extra // 2
-        elif self.proportional_slots():
-            self._external_resize_pending = False
 
         cursor = allocation.y + border + top_offset
         for child in children:
@@ -980,7 +922,9 @@ class PanelStack(Gtk.Box):
 
         toplevel = self.get_toplevel()
         window = toplevel if isinstance(toplevel, Gtk.Window) else None
-        fit_window = not proportional and window is not None and self._window_can_fit(window)
+        fit_window = (
+            not proportional and window is not None and self._window_can_fit(window)
+        )
         if fit_window:
             # No proportional panels to absorb/give space: allow the dragged fixed
             # panel to grow by resizing the window.
@@ -994,12 +938,18 @@ class PanelStack(Gtk.Box):
             "heights": dict(heights),
             "size_overrides": {slot: heights[slot]},
             "start": heights[slot],
+            "spec": slot.get_size_spec(),
             "minimum": slot._minimum_height(),
             "room": room,
             "fit_window": fit_window,
             "window": window,
         }
         return True
+
+    def is_resizing(self, slot):
+        """If a resize of `slot` is in progress (between begin and commit/cancel)."""
+        state = self._resize_state
+        return state is not None and state["slot"] is slot
 
     def resize_limit(self, slot):
         state = self._resize_state
@@ -1032,8 +982,8 @@ class PanelStack(Gtk.Box):
                 if abs(delta) >= 1:
                     width = max(1, window.get_allocated_width())
                     target = max(1, window_height + delta)
-                    self._expected_toplevel_height = target
-                    self._external_resize_pending = False
+                    # Raise the limit first, or the window cannot grow
+                    self._set_window_max_height(window, target)
                     window.resize(width, target)
             heights = dict(bases)
         else:
@@ -1056,6 +1006,8 @@ class PanelStack(Gtk.Box):
         self.queue_resize()
 
     def cancel_resize(self, slot):
-        if self._resize_state is not None and self._resize_state["slot"] is slot:
+        if self.is_resizing(slot):
+            # Whatever the live size was changed to, it was never saved
+            slot._reset_size_spec(self._resize_state["spec"])
             self._resize_state = None
             self.queue_resize()

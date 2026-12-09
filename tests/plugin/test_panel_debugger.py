@@ -13,7 +13,7 @@ from gi.repository import Gdk, Gtk
 from quodlibet import app, config, player
 from quodlibet.library import SongFileLibrary, SongLibrarian
 from quodlibet.qltk.notif import TaskController
-from quodlibet.qltk.panels.status import QueueButton
+from quodlibet.qltk.panels.utilitypanel import QueueButton
 from quodlibet.qltk.panelslot import PROPORTIONAL
 from quodlibet.qltk.quodlibetwindow import QuodLibetWindow
 from tests import destroy_fake_app, init_fake_app, run_gtk_loop
@@ -647,6 +647,23 @@ class TPanelDebugger(PluginTestCase):
         value.emit("activate")
         assert self.window.sidebar_slot.get_size_spec() == "12pt"
         assert not self.mod._has_class(value, "error")
+        prefs.destroy()
+
+    def test_leaving_the_size_entry_applies_the_value(self):
+        prefs = self.plugin.PluginPreferences(None)
+        _mode, value, _buttons = self._sizing_controls(
+            prefs._table, self._row_of("SidebarPanel")
+        )
+        value.set_text("12pt")
+        event = Gdk.Event.new(Gdk.EventType.FOCUS_CHANGE)
+        # GTK is told to go on handling the event
+        assert value.emit("focus-out-event", event) is False
+        assert self.window.sidebar_slot.get_size_spec() == "12pt"
+
+        value.set_text("12vw")
+        value.emit("focus-out-event", event)
+        assert self.window.sidebar_slot.get_size_spec() == "12pt"
+        assert self.mod._has_class(value, "error")
         prefs.destroy()
 
     def test_size_steppers_preserve_units_and_shift_changes_step(self):

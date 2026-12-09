@@ -20,7 +20,6 @@ disabled.
 Every panel has its own place in the main box, so every panel can be moved.
 """
 
-import re
 import weakref
 from dataclasses import dataclass
 from decimal import Decimal
@@ -33,6 +32,7 @@ from quodlibet.qltk import Icons
 from quodlibet.qltk.panelslot import (
     FIXED,
     PROPORTIONAL,
+    SIZE_SPEC_RE,
     SIZING_MODES,
     PanelSlot,
     PanelStack,
@@ -168,13 +168,8 @@ def has_border(entry: Entry) -> bool:
     return _has_class(entry.widget, BORDER_CLASS)
 
 
-_SIZE_VALUE_RE = re.compile(
-    r"^\s*(?P<value>(?:\d+(?:\.\d*)?|\.\d+))\s*(?P<unit>[a-zA-Z]*)\s*$"
-)
-
-
 def _step_size_spec(value: str, amount: int, panel: Gtk.Widget) -> str:
-    match = _SIZE_VALUE_RE.fullmatch(value)
+    match = SIZE_SPEC_RE.fullmatch(value)
     if match is None:
         raise ValueError("Enter a non-negative size such as 180, 12pt, or 10em")
     parse_size_spec(value, panel)
@@ -200,7 +195,7 @@ def set_border(entry: Entry, on: bool):
 def set_shown(entry: Entry, shown: bool):
     container = entry.container
     if shown == container.get_visible():
-        return True
+        return
 
     context = container.get_style_context()
     if shown:
@@ -221,7 +216,8 @@ def set_shown(entry: Entry, shown: bool):
             # Stop a `show_all()` further up from bringing it back
             container.set_no_show_all(True)
     if isinstance(entry.slot, PanelSlot):
-        return entry.slot.set_panel_visible(shown)
+        entry.slot.set_panel_visible(shown)
+        return
 
     targets = [container]
     if entry.widget is not container:
@@ -232,7 +228,6 @@ def set_shown(entry: Entry, shown: bool):
     else:
         for target in reversed(targets):
             target.hide()
-    return True
 
 
 _original_order: list[Gtk.Widget] = []
@@ -465,8 +460,8 @@ class PanelList(Gtk.Box):
             value_entry.set_tooltip_text(
                 self._value_tooltip(mode_control.get_active_id())
             )
-            value_entry.connect("activate", self._on_value_changed, entry)
-            value_entry.connect("focus-out-event", self._on_value_changed, entry)
+            value_entry.connect("activate", self._on_value_activate, entry)
+            value_entry.connect("focus-out-event", self._on_value_focus_out, entry)
             value_entry.connect("changed", self._on_value_text_changed)
             sizing.pack_start(value_entry, False, True, 0)
 
@@ -521,20 +516,23 @@ class PanelList(Gtk.Box):
         self.refresh()
 
     def _on_visible_toggled(self, button, entry):
-        if not set_shown(entry, button.get_active()):
-            button.set_active(True)
+        set_shown(entry, button.get_active())
 
     def _on_mode_changed(self, control, entry):
         if isinstance(entry.slot, PanelSlot):
             entry.slot.set_mode(control.get_active_id())
             self._update_status(force_entry=entry)
 
-    def _on_value_changed(self, control, entry_or_event, *args):
-        # activate passes (entry_widget, panel_entry)
-        # focus-out-event passes (entry_widget, event, panel_entry)
-        entry = args[-1] if args else entry_or_event
-        if not hasattr(entry, "slot"):
-            return False
+    def _on_value_activate(self, control, entry):
+        self._commit_value(control, entry)
+
+    def _on_value_focus_out(self, control, _event, entry):
+        self._commit_value(control, entry)
+        # Let GTK go on handling the event
+        return False
+
+    def _commit_value(self, control, entry):
+        """Apply what was typed in `control` to the slot of `entry`."""
         if isinstance(entry.slot, PanelSlot):
             try:
                 mode = entry.slot.get_mode()
@@ -548,14 +546,13 @@ class PanelList(Gtk.Box):
             except ValueError as error:
                 control.get_style_context().add_class("error")
                 control.set_tooltip_text(str(error))
-                return False
+                return
             control.get_style_context().remove_class("error")
             control.set_tooltip_text(self._value_tooltip(mode))
             if mode == PROPORTIONAL:
                 control.set_text(f"{entry.slot.get_weight():g}%")
             else:
                 control.set_text(entry.slot.get_size_spec())
-        return False
 
     def _on_value_text_changed(self, value_entry):
         value_entry.set_width_chars(max(7, len(value_entry.get_text())))

@@ -22,10 +22,10 @@ from quodlibet.player.nullbe import NullPlayer
 from quodlibet.plugins.gui import UserInterfacePluginHandler
 from quodlibet.qltk import panels
 from quodlibet.qltk.panels.browserpanel import BrowserPanel
+from quodlibet.qltk.panels.playbackpanel import PlaybackPanel
 from quodlibet.qltk.panels.queuepanel import QueuePanel
 from quodlibet.qltk.panels.sidebarpanel import SidebarPanel
-from quodlibet.qltk.panels.status import QueueButton, UtilityPanel
-from quodlibet.qltk.panels.toolbar import PlaybackPanel
+from quodlibet.qltk.panels.utilitypanel import QueueButton, UtilityPanel
 from quodlibet.qltk.panelslot import (
     FIXED,
     PROPORTIONAL,
@@ -870,15 +870,23 @@ class TPanelStackResizing(TestCase):
         assert browser_extra > 0
         assert abs(sidebar_extra - browser_extra * 3) <= 3
 
-    def test_zero_weight_or_no_proportional_panels_leave_blank_space(self):
+    def test_zero_weight_leaves_blank_space(self):
         browser = self.window.browser_slot
         browser.set_weight(0)
         pump()
         assert not self._filled()
 
+    def test_no_proportional_panels_fit_the_window_to_the_content(self):
+        browser = self.window.browser_slot
         browser.set_mode("fixed")
         pump()
-        assert not self._filled()
+        assert self._filled()
+        # The window manager is told not to make the window any higher
+        assert abs(self.stack._window_limit - self.window.get_allocated_height()) <= 2
+
+        browser.set_mode("proportional")
+        pump()
+        assert self.stack._window_limit == PanelStack.NO_LIMIT
 
     def test_fixed_size_constraints_are_in_the_stack_minimum(self):
         sizes = {
@@ -1015,12 +1023,41 @@ class TPanelStackResizing(TestCase):
         )
         assert self._filled()
 
-    def test_hiding_the_last_proportional_panel_leaves_blank_space(self):
+    def test_hiding_the_last_proportional_panel_fits_the_window(self):
         self.window.browser_slot.set_panel_visible(False)
         pump()
         assert not self.window.browser_slot.get_visible()
         assert not self.window.browser_panel.get_visible()
-        assert not self._filled()
+        assert self._filled()
+
+    def test_growing_a_panel_raises_the_height_limit(self):
+        self.window.browser_slot.set_mode("fixed")
+        self.window.queue_panel.set_expanded(True)
+        pump()
+        slot = self._slot("queue")
+        edge = self.stack.grip_edges(slot)[0]
+        limit = self.stack._window_limit
+        self._drag(slot, edge, 40 if edge == Gtk.PositionType.BOTTOM else -40)
+        assert self.stack._window_limit >= limit + 30
+
+    def test_a_cancelled_resize_gives_the_size_back(self):
+        self.window.queue_panel.set_expanded(True)
+        pump()
+        slot = self._slot("queue")
+        edge = self.stack.grip_edges(slot)[0]
+        before = slot.get_size_spec()
+        assert self.stack.begin_resize(slot, edge)
+        assert self.stack.is_resizing(slot)
+        self.stack.resize_slot(slot, edge, self.stack._resize_state["start"] + 20)
+        assert slot.get_size_spec() != before
+        self.stack.cancel_resize(slot)
+        assert not self.stack.is_resizing(slot)
+        assert slot.get_size_spec() == before
+
+    def test_a_panel_hiding_updates_the_layout_once(self):
+        with mock.patch.object(self.stack, "_update_grips") as update:
+            self.window.browser_slot.set_panel_visible(False)
+        assert update.call_count == 1
 
     def test_proportional_queue_can_be_collapsed(self):
         self.window.queue_slot.set_mode(PROPORTIONAL)

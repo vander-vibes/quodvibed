@@ -54,8 +54,8 @@ class QueueButton(HighlightToggleButton):
         visible = button.get_active()
         if self._queue_slot is None:
             self._queue.set_visible(visible)
-        elif not self._queue_slot.set_panel_visible(visible):
-            button.set_active(self._queue.get_visible())
+        else:
+            self._queue_slot.set_panel_visible(visible)
 
 
 class UtilityPanel(Gtk.HBox):

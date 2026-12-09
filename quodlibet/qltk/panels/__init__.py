@@ -11,20 +11,21 @@
 """The panels of the main window.
 
 A panel is a top-level part of the window that the Panel Debugger can find,
-hide, draw a border around, and move. Panels live in this package and are
-named ``*Panel`` after their role, not after where they happen to be shown:
-the playback panel is still called that when the debugger moves it to the
-bottom, and the utility panel is not tied to displaying a status.
+hide, draw a border around, and move. A panel lives in a module named
+``<role>panel.py`` after the class it holds, and is named ``*Panel`` after its
+role, not after where it happens to be shown: the playback panel is still
+called that when the debugger moves it to the bottom, and the utility panel is
+not tied to displaying a status.
 
 Layout wrappers (``PanelSlot``) deliberately live outside this package. The
 debugger treats every class defined in here as a panel.
 """
 
 from quodlibet.qltk.panels.browserpanel import BrowserPanel
+from quodlibet.qltk.panels.playbackpanel import PlaybackPanel
 from quodlibet.qltk.panels.queuepanel import QueuePanel
 from quodlibet.qltk.panels.sidebarpanel import SidebarPanel
-from quodlibet.qltk.panels.status import UtilityPanel
-from quodlibet.qltk.panels.toolbar import PlaybackPanel
+from quodlibet.qltk.panels.utilitypanel import UtilityPanel
 
 __all__ = [
     "BrowserPanel",

@@ -34,6 +34,7 @@ from quodlibet.qltk.getstring import GetStringDialog
 from quodlibet.qltk.bookmarks import EditBookmarks
 from quodlibet.qltk.shortcuts import show_shortcuts
 from quodlibet.qltk.information import Information
+from quodlibet.qltk.legacy import LegacyMainWindowMixin
 from quodlibet.qltk.msg import ErrorMessage, WarningMessage
 from quodlibet.qltk.playorder import (
     PlayOrderWidget,
@@ -397,7 +398,7 @@ def _browser_items(prefix, external=False):
 (DND_URI_LIST,) = range(1)
 
 
-class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
+class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow, LegacyMainWindowMixin):
     def __init__(self, library, player, headless=False, restore_cb=None):
         super().__init__(dialog=False)
 
@@ -517,9 +518,7 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
         main_box.register_panel(self.queue_slot)
 
         play_order = PlayOrderWidget(self.songlist.model, player)
-        self.utility_panel = UtilityPanel(
-            play_order, self.queue_panel, self.queue_slot
-        )
+        self.utility_panel = UtilityPanel(play_order, self.queue_panel, self.queue_slot)
         self.utility_panel.show_all()
         self.order = play_order
         self.status_bar = self.utility_panel.status_bar
