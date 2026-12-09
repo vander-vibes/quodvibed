@@ -73,11 +73,6 @@ from quodlibet.qltk.panelslot import (
     PanelStack,
 )
 
-# DEPRECATED (backwards compatibility with main): these classes used to be
-# defined in this module. Keep the old import paths working.
-TopBar = PlaybackPanel
-StatusBarBox = UtilityPanel
-
 
 class PlayerOptions(GObject.Object):
     """Provides a simplified interface for playback options.
@@ -469,9 +464,6 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
         self.playback_slot = PanelSlot(
             self.playback_panel,
             "memory",
-            "playback_panel_share",
-            0.15,
-            takes_share=False,
             mode_option="playback_panel_mode",
             default_mode=FIXED,
             size_option="playback_panel_size",
@@ -489,11 +481,7 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
         self.sidebar_slot = PanelSlot(
             self.sidebar_panel,
             "memory",
-            "sidebar_panel_position",
-            0.25,
-            legacy_option="sidebar_panel_pos",
             grip_edge=Gtk.PositionType.BOTTOM,
-            both_grips=True,
             mode_option="sidebar_panel_mode",
             default_mode=FIXED,
             size_option="sidebar_panel_size",
@@ -507,9 +495,6 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
         self.browser_slot = PanelSlot(
             self.browser_panel,
             "memory",
-            "browser_panel_share",
-            0.5,
-            takes_share=False,
             mode_option="browser_panel_mode",
             default_mode=PROPORTIONAL,
             weight_option="browser_panel_weight",
@@ -520,12 +505,7 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
         self.queue_slot = PanelSlot(
             self.queue_panel,
             "memory",
-            "queue_panel_share",
-            0.25,
-            legacy_option="queue_panel_position",
-            legacy_invert=True,
             grip_edge=Gtk.PositionType.TOP,
-            both_grips=True,
             takes_share=self.queue_panel.get_expanded,
             on_expand=lambda: self.queue_panel.set_expanded(True),
             mode_option="queue_panel_mode",
@@ -547,9 +527,6 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
         self.utility_slot = PanelSlot(
             self.utility_panel,
             "memory",
-            "utility_panel_share",
-            0.1,
-            takes_share=False,
             mode_option="utility_panel_mode",
             default_mode=LOCKED,
             size_option="utility_panel_size",
@@ -690,45 +667,6 @@ class QuodLibetWindow(Window, PersistentWindowMixin, AppWindow):
         """
 
         self.playback_panel.set_seekbar_widget(widget)
-
-    # --- DEPRECATED (backwards compatibility with main) --------------------
-    # These names were part of the window's de-facto API before the panels
-    # were extracted. They read through to the canonical names above.
-
-    @property
-    def top_bar(self):
-        """Deprecated alias for :attr:`playback_panel`."""
-
-        return self.playback_panel
-
-    @property
-    def qexpander(self):
-        """Deprecated alias for :attr:`queue_panel`."""
-
-        return self.queue_panel
-
-    @property
-    def side_book(self):
-        """Deprecated alias for :attr:`sidebar_panel`."""
-
-        return self.sidebar_panel
-
-    @property
-    def side_book_empty(self):
-        """Deprecated alias for :attr:`sidebar_empty`."""
-
-        return self.sidebar_empty
-
-    @property
-    def statusbar(self):
-        """Deprecated alias for :attr:`status_bar`."""
-
-        return self.status_bar
-
-    def hide_side_book(self):
-        """Deprecated alias for :meth:`hide_sidebar`."""
-
-        self.hide_sidebar()
 
     def set_as_osx_window(self, osx_app):
         assert osx_app

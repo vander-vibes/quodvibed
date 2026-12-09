@@ -68,8 +68,7 @@ BORDER_CSS = "\n".join(
     [
         f".{BORDER_CLASS} {{ border: 2px solid #e5484d; }}",
         *(
-            f".{BORDER_CLASS}.{_border_color_class(type_)} "
-            f"{{ border-color: {color}; }}"
+            f".{BORDER_CLASS}.{_border_color_class(type_)} {{ border-color: {color}; }}"
             for type_, color in BORDER_COLORS.items()
         ),
     ]
@@ -169,21 +168,6 @@ def has_border(entry: Entry) -> bool:
     return _has_class(entry.widget, BORDER_CLASS)
 
 
-def is_stretch(entry: Entry) -> bool:
-    stack = entry.slot.get_parent()
-    return isinstance(stack, PanelStack) and stack.is_stretch(entry.slot)
-
-
-def stretch_status(entry: Entry) -> str:
-    """Compatibility status for whether this panel is Proportional."""
-    stack = entry.slot.get_parent()
-    if not isinstance(stack, PanelStack):
-        return "off"
-    if stack.is_stretch(entry.slot):
-        return "on" if stack.is_stretch_active(entry.slot) else "idle"
-    return "off"
-
-
 _SIZE_VALUE_RE = re.compile(
     r"^\s*(?P<value>(?:\d+(?:\.\d*)?|\.\d+))\s*(?P<unit>[a-zA-Z]*)\s*$"
 )
@@ -199,12 +183,6 @@ def _step_size_spec(value: str, amount: int, panel: Gtk.Widget) -> str:
     if "." in formatted:
         formatted = formatted.rstrip("0").rstrip(".")
     return f"{formatted}{match.group('unit')}"
-
-
-def set_stretch(entry: Entry):
-    stack = entry.slot.get_parent()
-    if isinstance(stack, PanelStack) and isinstance(entry.slot, PanelSlot):
-        entry.slot.set_mode(PROPORTIONAL)
 
 
 def set_border(entry: Entry, on: bool):
@@ -480,13 +458,13 @@ class PanelList(Gtk.Box):
             mode_control.set_active_id(
                 entry.slot.get_mode() if isinstance(entry.slot, PanelSlot) else FIXED
             )
-            mode_handler = mode_control.connect(
-                "changed", self._on_mode_changed, entry
-            )
+            mode_handler = mode_control.connect("changed", self._on_mode_changed, entry)
             sizing.pack_start(mode_control, False, True, 0)
 
             value_entry = Gtk.Entry(width_chars=7)
-            value_entry.set_tooltip_text(self._value_tooltip(mode_control.get_active_id()))
+            value_entry.set_tooltip_text(
+                self._value_tooltip(mode_control.get_active_id())
+            )
             value_entry.connect("activate", self._on_value_changed, entry)
             value_entry.connect("focus-out-event", self._on_value_changed, entry)
             value_entry.connect("changed", self._on_value_text_changed)
@@ -499,9 +477,7 @@ class PanelList(Gtk.Box):
                 ("+", _("Increase value"), 1),
             ]:
                 step_button = Gtk.Button.new_with_label(label)
-                step_button.set_tooltip_text(
-                    f"{tooltip} ({_('Shift-click for 10')})"
-                )
+                step_button.set_tooltip_text(f"{tooltip} ({_('Shift-click for 10')})")
                 step_button.connect("button-press-event", self._on_step_button_press)
                 step_button.connect(
                     "clicked", self._on_step_clicked, entry, value_entry, direction

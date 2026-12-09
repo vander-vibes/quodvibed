@@ -57,6 +57,7 @@ class QueueButton(HighlightToggleButton):
         elif not self._queue_slot.set_panel_visible(visible):
             button.set_active(self._queue.get_visible())
 
+
 class UtilityPanel(Gtk.HBox):
     """A strip of auxiliary controls and status information.
 
@@ -90,15 +91,3 @@ class UtilityPanel(Gtk.HBox):
         queue_button = QueueButton(queue, queue_slot)
 
         row.pack_start(queue_button, False, True, 0)
-
-    # DEPRECATED (backwards compatibility): the old attribute name, kept for
-    # code that used ``StatusBarBox.statusbar`` on the main branch.
-    @property
-    def statusbar(self):
-        return self.status_bar
-
-
-# DEPRECATED (backwards compatibility): the old name, kept so that imports
-# such as ``from quodlibet.qltk.panels.status import StatusBarBox`` keep
-# working.
-StatusBarBox = UtilityPanel

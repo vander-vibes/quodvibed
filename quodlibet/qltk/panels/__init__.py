@@ -20,32 +20,16 @@ Layout wrappers (``PanelSlot``) deliberately live outside this package. The
 debugger treats every class defined in here as a panel.
 """
 
-from importlib import import_module
+from quodlibet.qltk.panels.browserpanel import BrowserPanel
+from quodlibet.qltk.panels.queuepanel import QueuePanel
+from quodlibet.qltk.panels.sidebarpanel import SidebarPanel
+from quodlibet.qltk.panels.status import UtilityPanel
+from quodlibet.qltk.panels.toolbar import PlaybackPanel
 
-# Canonical names. Every panel uses the ``*Panel`` suffix.
-_EXPORTS = {
-    "BrowserPanel": "quodlibet.qltk.panels.browserpanel",
-    "PlaybackPanel": "quodlibet.qltk.panels.toolbar",
-    "UtilityPanel": "quodlibet.qltk.panels.status",
-    "QueuePanel": "quodlibet.qltk.panels.queuepanel",
-    "SidebarPanel": "quodlibet.qltk.panels.sidebarpanel",
-}
-
-# DEPRECATED (backwards compatibility): the names used before the panels were
-# named after their role. They resolve to the same classes, so isinstance()
-# checks and imports keep working.
-_ALIASES = {
-    "TopBar": "PlaybackPanel",
-    "StatusBarBox": "UtilityPanel",
-}
-
-__all__ = list(_EXPORTS) + list(_ALIASES)
-
-
-def __getattr__(name):
-    canonical = _ALIASES.get(name, name)
-    try:
-        module = import_module(_EXPORTS[canonical])
-    except KeyError:
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}") from None
-    return getattr(module, canonical)
+__all__ = [
+    "BrowserPanel",
+    "PlaybackPanel",
+    "QueuePanel",
+    "SidebarPanel",
+    "UtilityPanel",
+]

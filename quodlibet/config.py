@@ -77,10 +77,9 @@ INITIAL: dict[str, dict[str, str]] = {
         "queue_stop_at_end": "false",
         "queue_keep_songs": "false",
         "queue_disable": "false",
-        # Panel shares are written on resize: "sidebar_panel_position" and
-        # "queue_panel_share". The older "sidebar_panel_pos" and
-        # "queue_panel_position" keys are only read for migration, and
-        # "sidebar_pos" / "queue_position" are obsolete and ignored.
+        # Panel sizing is stored per panel as "<name>_panel_mode", "_size" and
+        # "_weight". The "sidebar_pos" and "queue_position" keys of earlier
+        # releases are no longer used.
         # <reversed?>tagname, song list sort
         "sortby": "0album",
         # Repeat on or off

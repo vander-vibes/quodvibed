@@ -14,6 +14,7 @@ from quodlibet import app, config, player
 from quodlibet.library import SongFileLibrary, SongLibrarian
 from quodlibet.qltk.notif import TaskController
 from quodlibet.qltk.panels.status import QueueButton
+from quodlibet.qltk.panelslot import PROPORTIONAL
 from quodlibet.qltk.quodlibetwindow import QuodLibetWindow
 from tests import destroy_fake_app, init_fake_app, run_gtk_loop
 from tests.plugin import PluginTestCase
@@ -155,7 +156,7 @@ class TPanelDebugger(PluginTestCase):
 
     def test_hide_browser_panel(self):
         browser = self._entry("BrowserPanel")
-        self.mod.set_stretch(self._entry("PlaybackPanel"))
+        self._entry("PlaybackPanel").slot.set_mode(PROPORTIONAL)
         self.mod.set_shown(browser, False)
         assert not browser.container.get_visible()
         self.window.get_child().show_all()
@@ -606,9 +607,7 @@ class TPanelDebugger(PluginTestCase):
                 c for c in sizing.get_children() if isinstance(c, Gtk.ComboBoxText)
             )
             current = entry.slot.get_mode()
-            selected = next(
-                mode for mode in modes if mode != current
-            )
+            selected = next(mode for mode in modes if mode != current)
             mode.set_active_id(selected)
             assert entry.slot.get_mode() == selected
             option = f"{entry.title.removesuffix('Panel').lower()}_panel_mode"
@@ -680,9 +679,7 @@ class TPanelDebugger(PluginTestCase):
     def test_proportional_steppers_show_percent_and_clamp_weights(self):
         prefs = self.plugin.PluginPreferences(None)
         grid = prefs._table
-        mode, value, buttons = self._sizing_controls(
-            grid, self._row_of("BrowserPanel")
-        )
+        mode, value, buttons = self._sizing_controls(grid, self._row_of("BrowserPanel"))
         assert mode.get_active_id() == "proportional"
         assert value.get_text() == "100%"
         assert [button.get_label() for button in buttons] == ["−", "+"]
@@ -740,15 +737,15 @@ class TPanelDebugger(PluginTestCase):
         visible = self._cell(grid, row, 3)
         assert visible.get_sensitive()
         mode.set_active_id("proportional")
-        assert stack.is_stretch(self.window.queue_slot)
-        assert not stack.is_stretch_active(self.window.queue_slot)
+        assert self.window.queue_slot.get_mode() == PROPORTIONAL
+        assert self.window.queue_slot not in stack.proportional_slots()
         self.window.queue_panel.set_expanded(True)
         run_gtk_loop()
-        assert stack.is_stretch_active(self.window.queue_slot)
+        assert self.window.queue_slot in stack.proportional_slots()
         self.window.queue_panel.set_expanded(False)
         run_gtk_loop()
         assert not self.window.queue_panel.get_expanded()
-        assert not stack.is_stretch_active(self.window.queue_slot)
+        assert self.window.queue_slot not in stack.proportional_slots()
         visible.set_active(False)
         assert not self.window.queue_slot.get_visible()
         prefs.destroy()
@@ -772,7 +769,7 @@ class TPanelDebugger(PluginTestCase):
         assert self.window.queue_panel.get_visible()
         assert button.get_active()
 
-        self.window.get_child().set_stretch(self.window.queue_slot)
+        self.window.queue_slot.set_mode(PROPORTIONAL)
         assert button.get_sensitive()
         assert visible.get_sensitive()
         prefs.destroy()

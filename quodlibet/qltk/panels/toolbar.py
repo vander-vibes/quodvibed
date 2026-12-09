@@ -98,8 +98,3 @@ class PlaybackPanel(Gtk.Toolbar):
 
     def __song_art_changed(self, player, songs, library):
         self.image.refresh()
-
-
-# DEPRECATED (backwards compatibility): the old name, kept so that imports
-# such as ``from quodlibet.qltk.panels.toolbar import TopBar`` keep working.
-TopBar = PlaybackPanel
