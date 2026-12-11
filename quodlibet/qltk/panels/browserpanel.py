@@ -7,6 +7,7 @@
 
 from gi.repository import Gtk
 
+from quodlibet.qltk.resizehold import WidthHold
 from quodlibet.qltk.x import Align
 
 
@@ -18,6 +19,10 @@ class BrowserPanel(Gtk.Frame):
         self.set_shadow_type(Gtk.ShadowType.NONE)
         self._contents = Align(top=3, bottom=3)
         Gtk.Frame.add(self, self._contents)
+        self._width_hold = WidthHold(self)
+
+    def do_size_allocate(self, allocation):
+        Gtk.Frame.do_size_allocate(self, self._width_hold.allocation_for(allocation))
 
     def add(self, widget):
         self._contents.add(widget)

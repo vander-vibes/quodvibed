@@ -8,8 +8,11 @@
 # the Free Software Foundation; either version 2 of the License, or
 # (at your option) any later version.
 
+from gi.repository import Gtk
+
 from quodlibet import config
 from quodlibet.qltk.queue import QueueExpander
+from quodlibet.qltk.resizehold import WidthHold
 
 
 class QueuePanel(QueueExpander):
@@ -25,6 +28,7 @@ class QueuePanel(QueueExpander):
 
     def __init__(self, library, player):
         super().__init__(library, player)
+        self._width_hold = WidthHold(self)
 
         # Not revealed by a `show_all()` further up; the setting decides
         self.set_no_show_all(True)
@@ -32,6 +36,10 @@ class QueuePanel(QueueExpander):
 
         # Connected only now, so that setting the initial state isn't saved
         self.connect("notify::visible", self._on_visible_changed)
+
+    def do_size_allocate(self, allocation):
+        held = self._width_hold.allocation_for(allocation)
+        Gtk.Expander.do_size_allocate(self, held)
 
     def _on_visible_changed(self, panel, param):
         config.set("memory", "queue", str(self.get_visible()))
