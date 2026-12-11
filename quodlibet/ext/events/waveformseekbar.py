@@ -13,6 +13,7 @@
 # (at your option) any later version.
 
 from functools import lru_cache
+from itertools import accumulate
 from math import ceil, floor
 
 from gi.repository import Gtk, Gdk, Gst
@@ -341,6 +342,8 @@ class WaveformScale(Gtk.EventBox):
 
     _rms_vals: list[int] = []
     _player = None
+    _mask = None
+    """The shape of the waveform, as `(geometry, A8 surface)`"""
 
     def __init__(self, player):
         super().__init__()
@@ -361,6 +364,7 @@ class WaveformScale(Gtk.EventBox):
 
     def reset(self, rms_vals):
         self._rms_vals = rms_vals
+        self._mask = None
         self._seeking = False
         self.queue_draw()
 
@@ -426,75 +430,132 @@ class WaveformScale(Gtk.EventBox):
         remaining_color,
         show_current_pos_config,
     ):
+        """Paints the shape of the waveform in the colors of its parts"""
+
         if width == 0 or height == 0:
             return
-        scale_factor = self.get_scale_factor()
-        pixel_ratio = float(scale_factor)
-        line_width = 1.0 / pixel_ratio
-
-        half_height = self.compute_half_height(height, pixel_ratio)
-
-        value_count = len(self._rms_vals)
-        max_value = max(self._rms_vals)
-        ratio_width = value_count / (float(width) * pixel_ratio)
-        ratio_height = max_value / half_height
-
-        cr.set_line_width(line_width)
-        cr.set_line_cap(cairo.LINE_CAP_ROUND)
-        cr.set_line_join(cairo.LINE_JOIN_ROUND)
-
-        position_width = self.position * width * pixel_ratio
-        mouse_position = self.mouse_position * scale_factor
-
-        hw = line_width / 2.0
-        # Avoiding object lookups is slightly faster
-        data = self._rms_vals
-
-        # Use the clip rectangles to redraw only what is necessary
-        for cx, _cy, cw, _ch in cr.copy_clip_rectangle_list():
-            for x in range(
-                int(floor(cx * pixel_ratio)), int(ceil((cx + cw) * pixel_ratio)), 1
-            ):
-                if mouse_position >= 0:
-                    if self._seeking:
-                        # The user is seeking (holding mousebutton down)
-                        fg_color = (
-                            elapsed_color if x < mouse_position else remaining_color
-                        )
-                    elif show_current_pos_config:
-                        # Use hover color and elapsed color to display the
-                        # current playing position while hovering
-                        if x < mouse_position:
-                            if x < position_width:
-                                fg_color = elapsed_color
-                            else:
-                                fg_color = hover_color
-                        elif x < position_width:
-                            fg_color = hover_color
-                        else:
-                            fg_color = remaining_color
-                    else:
-                        # The mouse is hovering the seekbar
-                        fg_color = (
-                            hover_color if x < mouse_position else remaining_color
-                        )
-                else:
-                    fg_color = elapsed_color if x < position_width else remaining_color
-
-                cr.set_source_rgba(*list(fg_color))
-
-                # Basic anti-aliasing / oversampling
-                u1 = max(0, int(floor((x - hw) * ratio_width)))
-                u2 = min(int(ceil((x + hw) * ratio_width)), len(data))
-                val = sum(data[u1:u2]) / (ratio_height * (u2 - u1)) if u1 != u2 else 0.0
-
-                hx = x / pixel_ratio + hw
-                cr.move_to(hx, half_height - val)
-                cr.line_to(hx, half_height + val)
-                cr.stroke()
+        pixel_ratio = float(self.get_scale_factor())
+        spans = self._color_spans(
+            int(ceil(width * pixel_ratio)),
+            self.position * width * pixel_ratio,
+            self.mouse_position * pixel_ratio,
+            elapsed_color,
+            hover_color,
+            remaining_color,
+            show_current_pos_config,
+        )
+        self._paint_mask(cr, self._get_mask(width, height, pixel_ratio), spans)
 
         self._last_drawn_position = self.position
         self._last_mouse_position = self.mouse_position
+
+    def _compute_amplitudes(self, width_px, pixel_ratio, half_height):
+        """The half height of the bar in each device pixel column"""
+
+        data = self._rms_vals
+        count = len(data)
+        max_value = max(data)
+        if not max_value:
+            return [0.0] * width_px
+
+        samples_per_px = count / width_px
+        scale = half_height / max_value
+        half_line = 0.5 / pixel_ratio
+        totals = [0.0, *accumulate(data)]
+
+        amplitudes = []
+        for x in range(width_px):
+            # Basic anti-aliasing / oversampling
+            first = max(0, int(floor((x - half_line) * samples_per_px)))
+            last = min(int(ceil((x + half_line) * samples_per_px)), count)
+            mean = (
+                (totals[last] - totals[first]) / (last - first) if last > first else 0.0
+            )
+            amplitudes.append(mean * scale)
+        return amplitudes
+
+    def _render_mask(self, width, height, pixel_ratio):
+        """The waveform as an alpha mask, to be colored when painting"""
+
+        width_px = int(ceil(width * pixel_ratio))
+        height_px = int(ceil(height * pixel_ratio))
+        mask = cairo.ImageSurface(cairo.FORMAT_A8, width_px, height_px)
+        mask.set_device_scale(pixel_ratio, pixel_ratio)
+        cr = cairo.Context(mask)
+
+        line_width = 1.0 / pixel_ratio
+        half_height = self.compute_half_height(height, pixel_ratio)
+        amplitudes = self._compute_amplitudes(width_px, pixel_ratio, half_height)
+        for x, amplitude in enumerate(amplitudes):
+            cr.rectangle(
+                x * line_width,
+                half_height - amplitude - line_width / 2,
+                line_width,
+                2 * amplitude + line_width,
+            )
+            # Filling the bars one by one is far faster than all at once
+            cr.fill()
+        return mask
+
+    def _get_mask(self, width, height, pixel_ratio):
+        """The mask for this size, only rendered again if something changed"""
+
+        geometry = (width, height, pixel_ratio)
+        if self._mask is None or self._mask[0] != geometry:
+            self._mask = (geometry, self._render_mask(*geometry))
+        return self._mask[1]
+
+    def _color_spans(
+        self,
+        width_px,
+        position_px,
+        mouse_px,
+        elapsed_color,
+        hover_color,
+        remaining_color,
+        show_current_pos,
+    ):
+        """Returns `(start, end, color)` in device pixels, left to right"""
+
+        def column(x):
+            # The first column which is not left of `x`
+            return min(width_px, max(0, int(ceil(x))))
+
+        position, mouse = column(position_px), column(mouse_px)
+        if mouse_px < 0:
+            ends = [(position, elapsed_color)]
+        elif self._seeking:
+            # The user is seeking (holding mousebutton down)
+            ends = [(mouse, elapsed_color)]
+        elif show_current_pos:
+            # Use hover color between the playing position and the mouse
+            ends = [
+                (min(position, mouse), elapsed_color),
+                (max(position, mouse), hover_color),
+            ]
+        else:
+            # The mouse is hovering the seekbar
+            ends = [(mouse, hover_color)]
+        ends.append((width_px, remaining_color))
+
+        spans = []
+        start = 0
+        for end, color in ends:
+            if end > start:
+                spans.append((start, end, color))
+                start = end
+        return spans
+
+    def _paint_mask(self, cr, mask, spans):
+        pixel_ratio = mask.get_device_scale()[0]
+        height = mask.get_height() / pixel_ratio
+        for start, end, color in spans:
+            cr.save()
+            cr.rectangle(start / pixel_ratio, 0, (end - start) / pixel_ratio, height)
+            cr.clip()
+            cr.set_source_rgba(color.red, color.green, color.blue, color.alpha)
+            cr.mask_surface(mask, 0, 0)
+            cr.restore()
 
     def draw_placeholder(self, cr, width, height, color: Gdk.RGBA):
         if width == 0 or height == 0:

@@ -426,6 +426,7 @@ class SongList(AllTreeView, SongListDnDMixin, DragScroll, util.InstanceTracker):
         self.get_selection().set_mode(Gtk.SelectionMode.MULTIPLE)
         self.set_fixed_height_mode(True)
         self.__csig = self.connect("columns-changed", self.__columns_changed)
+        self.connect_after("draw", self._draw_current_row_highlight)
         self._first_column = None
         # A priority list of how to apply the sort keys.
         # might contain column header names not present...
@@ -736,6 +737,40 @@ class SongList(AllTreeView, SongListDnDMixin, DragScroll, util.InstanceTracker):
         if iter_:
             path = model.get_path(iter_)
             model.row_changed(path, iter_)
+
+    def _draw_current_row_highlight(self, widget, cr):
+        """Marks the row of the current song.
+
+        Done once per redraw, on top of the rows, so it has to stay
+        translucent. Doing it for each cell makes redrawing much slower.
+        """
+
+        path = self.get_model().current_path
+        if path is None or self.get_selection().path_is_selected(path):
+            return False
+        area = self.get_background_area(path, None)
+        _x, top = self.convert_bin_window_to_widget_coords(0, area.y)
+        _x, header_height = self.convert_bin_window_to_widget_coords(0, 0)
+        if top + area.height <= header_height:
+            return False
+
+        context = self.get_style_context()
+        color = context.get_color(context.get_state())
+        width = self.get_allocated_width()
+
+        cr.save()
+        cr.rectangle(0, header_height, width, self.get_allocated_height())
+        cr.clip()
+        cr.set_source_rgba(color.red, color.green, color.blue, 0.07)
+        cr.rectangle(0, top, width, area.height)
+        cr.fill()
+        # A thin line above and below
+        cr.set_source_rgba(color.red, color.green, color.blue, 0.2)
+        cr.rectangle(0, top, width, 1)
+        cr.rectangle(0, top + area.height - 1, width, 1)
+        cr.fill()
+        cr.restore()
+        return False
 
     def __columns_changed(self, *args):
         headers = [h.header_name for h in self.get_columns()]
